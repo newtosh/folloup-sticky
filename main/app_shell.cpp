@@ -13,7 +13,6 @@
 #include "device_sleep_runtime.h"
 #include "display_service.h"
 #include "esp_err.h"
-#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
@@ -1738,25 +1737,8 @@ void InitDeviceSleepRuntime()
 
 }  // namespace
 
-static void LogBootHeap(const char* when)
-{
-    ESP_LOGI(kTag,
-             "Boot heap (%s): internal_free=%u largest=%u min_ever=%u dma_free=%u dma_largest=%u "
-             "psram_free=%u",
-             when,
-             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-             static_cast<unsigned>(
-                 heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-             static_cast<unsigned>(
-                 heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
-             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)),
-             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
-}
-
 void Run()
 {
-    LogBootHeap("start");
     ESP_ERROR_CHECK(power_service::EnablePowerHold());
     ConfirmPendingOtaImage();
     ESP_ERROR_CHECK(power_service::Init());
@@ -1807,7 +1789,6 @@ void Run()
                  esp_err_to_name(initial_err));
     }
     s_startup_complete.store(true, std::memory_order_relaxed);
-    LogBootHeap("startup complete");
 }
 
 }  // namespace app_shell
