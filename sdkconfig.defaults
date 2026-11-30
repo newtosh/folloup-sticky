@@ -19,14 +19,6 @@ CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
 # Both options only move allocations out of internal RAM, so boot-time needs (issue #3) shrink.
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
-# Enabling SPIRAM_TRY_ALLOCATE_WIFI_LWIP also raises the Wi-Fi defaults (16 static RX
-# buffers allocated at esp_wifi_init, RX BA window 16). Pin the previous, hardware-tested
-# values so boot-time internal RAM use doesn't grow (issue #3). TX buffers become static
-# (forced by Kconfig in this mode); they are allocated through wifi_malloc, which now
-# prefers PSRAM.
-CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=10
-CONFIG_ESP_WIFI_RX_BA_WIN=6
-CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=4
 
 # Waveshare board: 16 MB QIO flash.
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
