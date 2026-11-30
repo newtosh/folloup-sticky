@@ -13,6 +13,7 @@
 
 #include "cJSON.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
@@ -510,6 +511,8 @@ std::string JsonString(cJSON* root)
     return json;
 }
 
+void LogPortalRequest(httpd_req_t* request, int status, size_t bytes, esp_err_t err);
+
 esp_err_t SendJsonResponse(httpd_req_t* request, int status_code, cJSON* root)
 {
     if (request == nullptr) {
@@ -536,7 +539,9 @@ esp_err_t SendJsonResponse(httpd_req_t* request, int status_code, cJSON* root)
             break;
     }
     httpd_resp_set_type(request, "application/json; charset=utf-8");
-    return httpd_resp_send(request, payload.c_str(), payload.size());
+    const esp_err_t err = httpd_resp_send(request, payload.c_str(), payload.size());
+    LogPortalRequest(request, status_code, payload.size(), err);
+    return err;
 }
 
 cJSON* BuildStatusJson(const UiState& ui_state, const ScanSnapshot* scan_snapshot,
@@ -606,11 +611,81 @@ TaskHandle_t s_dns_task = nullptr;
 int s_dns_socket = -1;
 std::atomic<bool> s_dns_stop{false};
 
+// Portal diagnostics, logged at INFO so a serial capture shows whether a phone ever reaches us.
+std::atomic<uint32_t> s_diag_dns_queries{0};
+std::atomic<uint32_t> s_diag_http_requests{0};
+std::atomic<uint32_t> s_diag_http_open{0};
+std::atomic<int> s_diag_http_live{0};
+constexpr uint32_t kDiagLogFirstDnsQueries = 15;
+constexpr int64_t kDiagHeartbeatUs = 10 * 1000 * 1000;
+
+void LogPortalHeartbeat(const char* reason)
+{
+    wifi_sta_list_t stations = {};
+    const int sta_count = esp_wifi_ap_get_sta_list(&stations) == ESP_OK ? stations.num : -1;
+    ESP_LOGI(kTag,
+             "Portal diag (%s): ap_clients=%d dns_queries=%lu http_conns=%lu live=%d "
+             "http_requests=%lu heap_internal_free=%u largest=%u min_ever=%u psram_free=%u",
+             reason, sta_count, static_cast<unsigned long>(s_diag_dns_queries.load()),
+             static_cast<unsigned long>(s_diag_http_open.load()), s_diag_http_live.load(),
+             static_cast<unsigned long>(s_diag_http_requests.load()),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(
+                 heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(
+                 heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+}
+
+void LogPortalRequest(httpd_req_t* request, int status, size_t bytes, esp_err_t err)
+{
+    const uint32_t n = s_diag_http_requests.fetch_add(1) + 1;
+    char host[64] = {};
+    if (httpd_req_get_hdr_value_str(request, "Host", host, sizeof(host)) != ESP_OK) {
+        std::snprintf(host, sizeof(host), "-");
+    }
+    ESP_LOGI(kTag, "HTTP #%lu fd=%d %s %s host=%s -> %d bytes=%u send=%s",
+             static_cast<unsigned long>(n), httpd_req_to_sockfd(request),
+             http_method_str(static_cast<http_method>(request->method)), request->uri, host,
+             status, static_cast<unsigned>(bytes), esp_err_to_name(err));
+}
+
+esp_err_t OnPortalSocketOpen(httpd_handle_t, int sockfd)
+{
+    s_diag_http_open.fetch_add(1);
+    const int live = s_diag_http_live.fetch_add(1) + 1;
+    sockaddr_in6 peer = {};
+    socklen_t peer_len = sizeof(peer);
+    char peer_text[48] = "?";
+    if (getpeername(sockfd, reinterpret_cast<sockaddr*>(&peer), &peer_len) == 0) {
+        if (peer.sin6_family == AF_INET) {
+            inet_ntoa_r(reinterpret_cast<sockaddr_in*>(&peer)->sin_addr, peer_text,
+                        sizeof(peer_text));
+        } else {
+            inet6_ntoa_r(peer.sin6_addr, peer_text, sizeof(peer_text));
+        }
+    }
+    ESP_LOGI(kTag, "HTTP conn open fd=%d peer=%s live=%d", sockfd, peer_text, live);
+    return ESP_OK;
+}
+
+void OnPortalSocketClose(httpd_handle_t, int sockfd)
+{
+    const int live = s_diag_http_live.fetch_sub(1) - 1;
+    ESP_LOGI(kTag, "HTTP conn close fd=%d live=%d", sockfd, live);
+    close(sockfd);  // a custom close_fn owns closing the socket
+}
+
 void CaptiveDnsTask(void*)
 {
     uint8_t rx[512];
     uint8_t tx[512];
+    int64_t next_heartbeat_us = esp_timer_get_time() + kDiagHeartbeatUs;
     while (!s_dns_stop.load(std::memory_order_relaxed)) {
+        if (esp_timer_get_time() >= next_heartbeat_us) {
+            LogPortalHeartbeat("periodic");
+            next_heartbeat_us = esp_timer_get_time() + kDiagHeartbeatUs;
+        }
         sockaddr_in client = {};
         socklen_t client_len = sizeof(client);
         const int len = recvfrom(s_dns_socket, rx, sizeof(rx), 0,
@@ -627,6 +702,27 @@ void CaptiveDnsTask(void*)
         question_end += 1 + 4;  // terminating zero label + QTYPE + QCLASS
         if (question_end > len || question_end + 16 > static_cast<int>(sizeof(tx))) {
             continue;
+        }
+
+        const uint32_t query_number = s_diag_dns_queries.fetch_add(1) + 1;
+        if (query_number <= kDiagLogFirstDnsQueries || query_number % 50 == 0) {
+            char qname[96] = {};
+            size_t out = 0;
+            for (int i = 12; i < question_end - 5 && rx[i] != 0 && out + 1 < sizeof(qname);) {
+                const int label = rx[i++];
+                for (int j = 0; j < label && i < len && out + 1 < sizeof(qname); ++j) {
+                    qname[out++] = static_cast<char>(rx[i++]);
+                }
+                if (out + 1 < sizeof(qname)) {
+                    qname[out++] = '.';
+                }
+            }
+            char from[16] = {};
+            inet_ntoa_r(client.sin_addr, from, sizeof(from));
+            ESP_LOGI(kTag, "DNS #%lu from %s qtype=%u %s -> 192.168.4.1",
+                     static_cast<unsigned long>(query_number), from,
+                     static_cast<unsigned>((rx[question_end - 4] << 8) | rx[question_end - 3]),
+                     qname);
         }
 
         memcpy(tx, rx, question_end);  // reuse the request header + question
@@ -683,7 +779,7 @@ void StartCaptiveDns()
     addr.sin_port = htons(kCaptiveDnsPort);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(s_dns_socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        ESP_LOGW(kTag, "Captive DNS bind failed");
+        ESP_LOGW(kTag, "Captive DNS bind failed: errno=%d", errno);
         close(s_dns_socket);
         s_dns_socket = -1;
         return;
@@ -693,12 +789,14 @@ void StartCaptiveDns()
     setsockopt(s_dns_socket, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     s_dns_stop.store(false, std::memory_order_relaxed);
-    if (xTaskCreate(CaptiveDnsTask, "captive_dns", 3072, nullptr, 5, &s_dns_task) != pdPASS) {
+    if (xTaskCreate(CaptiveDnsTask, "captive_dns", 4096, nullptr, 5, &s_dns_task) != pdPASS) {
         ESP_LOGW(kTag, "Captive DNS task create failed");
         close(s_dns_socket);
         s_dns_socket = -1;
         s_dns_task = nullptr;
+        return;
     }
+    ESP_LOGI(kTag, "Captive DNS listening on UDP %u (fd=%d)", kCaptiveDnsPort, s_dns_socket);
 }
 
 void StopCaptiveDns()
@@ -716,6 +814,7 @@ esp_err_t HandleCaptivePortalRedirect(httpd_req_t* request, httpd_err_code_t)
     // squat on the small session table: close each redirected connection once it is answered.
     httpd_resp_set_hdr(request, "Connection", "close");
     const esp_err_t err = httpd_resp_send(request, "", 0);
+    LogPortalRequest(request, 302, 0, err);
     httpd_sess_trigger_close(request->handle, httpd_req_to_sockfd(request));
     return err;
 }
@@ -726,8 +825,10 @@ esp_err_t SendEmbeddedAsset(httpd_req_t* request, const uint8_t* start, const ui
     httpd_resp_set_status(request, HTTPD_200);
     httpd_resp_set_type(request, content_type);
     const ssize_t length = end - start;
-    return httpd_resp_send(request, reinterpret_cast<const char*>(start),
-                           length > 0 ? length : 0);
+    const esp_err_t err = httpd_resp_send(request, reinterpret_cast<const char*>(start),
+                                          length > 0 ? length : 0);
+    LogPortalRequest(request, 200, length > 0 ? length : 0, err);
+    return err;
 }
 
 esp_err_t HandlePortalRoot(httpd_req_t* request)
@@ -889,8 +990,13 @@ void StartConfigPortal()
                   "Raise CONFIG_LWIP_MAX_SOCKETS: the portal needs room for parallel page loads");
     config.max_open_sockets = kPortalMaxSessions;
     config.lru_purge_enable = true;
+    config.open_fn = OnPortalSocketOpen;
+    config.close_fn = OnPortalSocketClose;
 
     esp_err_t err = httpd_start(&s_portal_server, &config);
+    ESP_LOGI(kTag, "httpd_start port=%u max_open_sockets=%u lwip_max_sockets=%d -> %s",
+             config.server_port, config.max_open_sockets, CONFIG_LWIP_MAX_SOCKETS,
+             esp_err_to_name(err));
     if (err != ESP_OK) {
         ESP_LOGE(kTag, "Failed to start Wi-Fi backend: %s", esp_err_to_name(err));
         s_portal_server = nullptr;
@@ -968,6 +1074,7 @@ void StartConfigPortal()
     }
 
     ESP_LOGI(kTag, "Wi-Fi backend active at %s", GetUiState().ap_url.c_str());
+    LogPortalHeartbeat("portal started");
 }
 
 void HandleWifiEvent(int32_t event_id, void* event_data);
@@ -1011,6 +1118,15 @@ void OnWifiConnectTimeout(void* arg)
     Notify(State::kDisconnected, "CONNECT TIMEOUT");
 }
 
+void OnApLeaseEvent(void*, esp_event_base_t, int32_t, void* event_data)
+{
+    if (event_data == nullptr) {
+        return;
+    }
+    const auto* event = static_cast<const ip_event_ap_staipassigned_t*>(event_data);
+    ESP_LOGI(kTag, "AP DHCP lease: " IPSTR " -> " MACSTR, IP2STR(&event->ip), MAC2STR(event->mac));
+}
+
 void InitializeStack()
 {
     if (s_stack_initialized) {
@@ -1033,6 +1149,8 @@ void InitializeStack()
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                                         OnIpEvent, nullptr,
                                                         &s_ip_event_handler));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_AP_STAIPASSIGNED,
+                                                        OnApLeaseEvent, nullptr, nullptr));
     UpdateAccessPointIdentity();
     s_stack_initialized = true;
 }
