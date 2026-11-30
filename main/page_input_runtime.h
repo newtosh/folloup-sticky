@@ -27,6 +27,11 @@ void ResetFocusForScreen(display_service::ScreenId screen);
 FocusMoveResult MoveFocusForCurrentScreen(int delta, bool page_jump = false);
 ButtonResult HandleButtonEventForCurrentScreen(const button_service::ButtonEventInfo& event);
 
+// Back one level inside the current page: leave an entered list / card / scroll container /
+// network list (the same state the DOWN-hold gesture exits). Repaints the page itself.
+// Returns true if something was exited; false when the page is already at its top level.
+bool ExitActiveControlForCurrentScreen();
+
 }  // namespace page_input_runtime
 
 #endif  // PAGE_INPUT_RUNTIME_H_

@@ -909,6 +909,37 @@ bool TakePendingFeedback(app_interaction::FeedbackCue* cue)
     return true;
 }
 
+bool StickyNoteBack()
+{
+    display_service::OverlayRefreshPolicy refresh_policy =
+        display_service::OverlayRefreshPolicy::kRebuildUnderlay;
+    bool closed = false;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        if (!s_initialized || !s_sticky_note_state.visible) {
+            return false;
+        }
+        s_last_overlay_activity_us = esp_timer_get_time();
+        const OverlayRefreshSnapshot before = CaptureOverlayRefreshSnapshotLocked();
+        if (s_sticky_note_state.scroll_active) {
+            s_sticky_note_state.scroll_active = false;
+            SyncStickyFocusLocked();
+        } else {
+            ClearStickyNoteLocked();
+            AdvanceOverlayInteractionGenerationLocked();
+            closed = true;
+        }
+        refresh_policy =
+            DetermineOverlayRefreshPolicy(before, CaptureOverlayRefreshSnapshotLocked());
+    }
+    ESP_LOGI(kTag, "Sticky back: %s", closed ? "closed" : "left scroll");
+    const esp_err_t err = SyncOverlayState(true, refresh_policy);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(kTag, "Sticky back refresh failed: %s", esp_err_to_name(err));
+    }
+    return true;
+}
+
 app_interaction::InputResult HandleButtonEvent(const button_service::ButtonEventInfo& event)
 {
     app_interaction::InputResult result = {};

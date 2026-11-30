@@ -1669,6 +1669,31 @@ ButtonResult HandleButtonEventForScreen(display_service::ScreenId screen,
     }
 }
 
+bool ExitActiveControlForCurrentScreen()
+{
+    switch (display_service::GetCurrentScreen()) {
+        case display_service::ScreenId::kVibeCheck:
+            return vibe_check_page_runtime::ExitFocusedCard();
+        case display_service::ScreenId::kSummarize:
+            return summarize_page_runtime::ExitActiveControl();
+        case display_service::ScreenId::kNotes:
+            return notes_page_runtime::ExitActiveControl();
+        case display_service::ScreenId::kTodos:
+            return todos_page_runtime::ExitActiveControl();
+        case display_service::ScreenId::kFollowUp:
+            return follow_up_page_runtime::ExitActiveControl();
+        case display_service::ScreenId::kDetails:
+            return details_page_runtime::ExitActiveControl();
+        case display_service::ScreenId::kWifi:
+            return ApplyWifiSecondaryActivateResult(
+                       wifi_page_runtime::SecondaryActivateFocusedItem())
+                .handled;
+        default:
+            // Home, Settings, Time, Onboarding: flat pages with no entered state.
+            return false;
+    }
+}
+
 ButtonResult HandleButtonEventForCurrentScreen(const button_service::ButtonEventInfo& event)
 {
     const display_service::ScreenId screen = display_service::GetCurrentScreen();

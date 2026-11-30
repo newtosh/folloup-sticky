@@ -504,11 +504,22 @@ void ShowDetailsScreenIfRequested()
 }
 
 // Return from the Details page to whichever page opened it.
+esp_err_t ShowDetailsSourceScreen();
+
 void HandleDetailsBackIfRequested()
 {
     if (!details_page_runtime::ConsumePendingBack()) {
         return;
     }
+    const esp_err_t err = ShowDetailsSourceScreen();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(kTag, "Details back navigation failed: %s", esp_err_to_name(err));
+    }
+}
+
+// The list page Details was opened from (Home if unknown).
+esp_err_t ShowDetailsSourceScreen()
+{
     esp_err_t err = ESP_OK;
     switch (details_page_runtime::SourcePage()) {
         case DetailsPageSource::kNotes:
@@ -524,9 +535,7 @@ void HandleDetailsBackIfRequested()
             err = ShowHomeScreen(display_service::RefreshMode::kFull);
             break;
     }
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGW(kTag, "Details back navigation failed: %s", esp_err_to_name(err));
-    }
+    return err;
 }
 
 esp_err_t ShowWifiScreen(display_service::RefreshMode refresh_mode)
@@ -1265,41 +1274,100 @@ void HandleWifiEvent(const wifi_service::Event& event, void*)
     (void)SyncWifiPageState(true);
 }
 
-// FN double-click -> Home. Not while recording/saving, during playback, with a dialog open
-// (overlays consume input before this runs, checked again here), or on the lock screen
-// (Home would bypass the lock). Returns true when the event was consumed.
-bool HandleFunctionDoubleClickHome()
+// FN double-click = "back one level". Skipped while recording/saving, during playback, with
+// a dialog open (select list, keyboard, confirm/storage card; those consume input before
+// this runs, checked again here), or on the lock screen (backing out would bypass the lock).
+// Returns the skip reason, or nullptr when the gesture may run.
+const char* FunctionDoubleClickBackSkipReason(bool allow_sticky_overlay)
 {
-    const char* skip = nullptr;
     if (recording_service::IsInitialized()) {
         const recording_service::UiState recording = recording_service::GetUiState();
         if (recording.armed || recording.recording || recording.saving || recording.exporting) {
-            skip = "recording";
+            return "recording";
         }
     }
-    if (skip == nullptr && playback_service::IsPlaying()) {
-        skip = "playback";
+    if (playback_service::IsPlaying()) {
+        return "playback";
     }
-    if (skip == nullptr && overlay_runtime::IsInputCaptured()) {
-        skip = "dialog open";
+    if (lock_screen_runtime::IsActive()) {
+        return "lock screen";
     }
-    if (skip == nullptr && lock_screen_runtime::IsActive()) {
-        skip = "lock screen";
+    if (overlay_runtime::IsInputCaptured() &&
+        !(allow_sticky_overlay && overlay_runtime::IsStickyNoteVisible() &&
+          !overlay_runtime::IsSelectModalVisible() && !overlay_runtime::IsKeyboardVisible() &&
+          !overlay_runtime::IsShutdownModalVisible() && !overlay_runtime::IsStorageModalVisible())) {
+        return "dialog open";
     }
-    if (skip != nullptr) {
-        ESP_LOGI(kTag, "FN double-click Home skipped: %s", skip);
+    return nullptr;
+}
+
+bool IsFunctionDoubleClick(const button_service::ButtonEventInfo& event)
+{
+    return event.button == button_service::ButtonId::kFunction &&
+           event.event == button_service::ButtonEvent::kDoubleClick;
+}
+
+// The sticky-note viewer is a full-page overlay, not a dialog, so it takes part in "back":
+// first leave transcript scroll, then close it. Runs ahead of overlay input dispatch (which
+// would otherwise swallow the event). Returns true when consumed.
+bool HandleFunctionDoubleClickStickyBack()
+{
+    if (!overlay_runtime::IsStickyNoteVisible()) {
         return false;
     }
-    if (display_service::GetCurrentScreen() == display_service::ScreenId::kHome) {
-        ESP_LOGI(kTag, "FN double-click Home: already home");
+    const char* skip = FunctionDoubleClickBackSkipReason(true);
+    if (skip != nullptr) {
+        ESP_LOGI(kTag, "FN double-click back skipped: %s", skip);
+        return false;
+    }
+    if (overlay_runtime::StickyNoteBack()) {
+        PlayFeedback(feedback_service::FeedbackEvent::kButtonDoubleClick);
         return true;
     }
-    ESP_LOGI(kTag, "FN double-click: going Home from screen=%d",
-             static_cast<int>(display_service::GetCurrentScreen()));
+    return false;
+}
+
+// Levels, innermost first: entered row/card/scroll/network list -> page top level ->
+// parent page (Details -> the list it came from; Onboarding opened from Settings -> Settings)
+// -> Home. On Home it does nothing. Repeated double-clicks therefore always reach Home.
+bool HandleFunctionDoubleClickBack()
+{
+    const char* skip = FunctionDoubleClickBackSkipReason(false);
+    if (skip != nullptr) {
+        ESP_LOGI(kTag, "FN double-click back skipped: %s", skip);
+        return false;
+    }
+    const display_service::ScreenId screen = display_service::GetCurrentScreen();
+    if (screen == display_service::ScreenId::kHome) {
+        ESP_LOGI(kTag, "FN double-click back: already home");
+        return true;
+    }
+    if (page_input_runtime::ExitActiveControlForCurrentScreen()) {
+        ESP_LOGI(kTag, "FN double-click back: left entered control on screen=%d",
+                 static_cast<int>(screen));
+        PlayFeedback(feedback_service::FeedbackEvent::kButtonDoubleClick);
+        return true;
+    }
+
     PlayFeedback(feedback_service::FeedbackEvent::kButtonDoubleClick);
-    const esp_err_t err = ShowHomeScreen(display_service::RefreshMode::kFull);
+    esp_err_t err = ESP_OK;
+    if (screen == display_service::ScreenId::kDetails) {
+        ESP_LOGI(kTag, "FN double-click back: Details -> source page");
+        err = ShowDetailsSourceScreen();
+    } else if (screen == display_service::ScreenId::kOnboarding && s_onboarding_from_settings) {
+        ESP_LOGI(kTag, "FN double-click back: Onboarding -> Settings");
+        s_onboarding_from_settings = false;
+        err = ShowSettingsScreen(display_service::RefreshMode::kFull);
+    } else {
+        if (screen == display_service::ScreenId::kOnboarding) {
+            // First-run onboarding: leaving it is the same as finishing it.
+            MarkOnboardingViewed();
+        }
+        ESP_LOGI(kTag, "FN double-click back: screen=%d -> Home", static_cast<int>(screen));
+        err = ShowHomeScreen(display_service::RefreshMode::kFull);
+    }
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGW(kTag, "FN double-click Home failed: %s", esp_err_to_name(err));
+        ESP_LOGW(kTag, "FN double-click back navigation failed: %s", esp_err_to_name(err));
     }
     return true;
 }
@@ -1309,6 +1377,11 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
     ESP_LOGI(kTag, "Button intent: button=%s event=%s pressed_ms=%lu",
              ButtonIdName(event.button), ButtonEventName(event.event),
              static_cast<unsigned long>(event.pressed_ms));
+
+    if (IsFunctionDoubleClick(event) && HandleFunctionDoubleClickStickyBack()) {
+        device_sleep_runtime::NotifyUserActivity();
+        return;
+    }
 
     const app_interaction::InputResult overlay_result =
         input_focus_runtime::HandleButtonEvent(event);
@@ -1378,10 +1451,9 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
         return;
     }
 
-    // Global: FN double-click goes Home from any page, ahead of the per-page handlers.
-    if (event.button == button_service::ButtonId::kFunction &&
-        event.event == button_service::ButtonEvent::kDoubleClick) {
-        if (HandleFunctionDoubleClickHome()) {
+    // Global: FN double-click goes back one level from any page, ahead of the page handlers.
+    if (IsFunctionDoubleClick(event)) {
+        if (HandleFunctionDoubleClickBack()) {
             return;
         }
     }
@@ -1437,8 +1509,9 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
             // lock-screen refresh, making the keys feel live behind the lock.
             break;
         case button_service::ButtonEvent::kDoubleClick:
-            // FN has no double-click action: lock/unlock moved to the PMIC power key
-            // (HandlePowerKeyInterrupt). DOWN is excluded because holding it is the
+            // FN double-click ("back one level") is handled globally above; it only lands
+            // here when skipped (recording, playback, dialog, lock screen). Lock/unlock lives
+            // on the PMIC power key (HandlePowerKeyInterrupt). DOWN is excluded because holding it is the
             // app-wide "exit an entered UI" gesture and the per-screen page input owns
             // its cue. Everything else just plays the double-click cue.
             if (event.button != button_service::ButtonId::kDown) {

@@ -78,6 +78,9 @@ esp_err_t ClearToast();
 // prev/next and dismissing via Close. A no-op (returns ESP_ERR_INVALID_ARG) when `items` is empty.
 esp_err_t ShowStickyNotes(const std::vector<StickyNoteItem>& items);
 esp_err_t DismissStickyNotes();
+// FN double-click "back one level" inside the sticky-note overlay: leaves transcript scroll
+// mode if it is entered, otherwise closes the overlay. Returns true if the overlay was visible.
+bool StickyNoteBack();
 
 }  // namespace overlay_runtime
 
