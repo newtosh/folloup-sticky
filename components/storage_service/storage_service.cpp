@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "followup_task_config.h"
 #include "freertos/FreeRTOS.h"
@@ -720,6 +721,24 @@ bool GetStorageStats(StorageStats* stats)
     return true;
 }
 
+// SD transfers bounce every sector through heap_caps_malloc(512, MALLOC_CAP_DMA) because the FATFS
+// buffers live in PSRAM, so log the internal/DMA heap before each mounted operation.
+static void LogSdHeap(const char* when)
+{
+    ESP_LOGI(kTag,
+             "SD heap (%s): internal_free=%u largest=%u min_ever=%u dma_free=%u dma_largest=%u "
+             "psram_free=%u",
+             when,
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(
+                 heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(
+                 heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+}
+
 esp_err_t RunWithMountedFilesystem(MountedFilesystemHandler handler, void* context)
 {
     if (handler == nullptr) {
@@ -738,11 +757,13 @@ esp_err_t RunWithMountedFilesystem(MountedFilesystemHandler handler, void* conte
             std::lock_guard<std::mutex> card_lock(s_card_mutex);
             err = MountCardLocked(card);
             if (err == ESP_OK) {
+                LogSdHeap("before op");
                 err = handler(card.mount_point().c_str(), context);
                 if (ShouldRetryMountedFilesystemOperation(err, card)) {
                     ESP_LOGW(kTag,
                              "Mounted filesystem operation failed: %s; remounting SD and retrying once",
                              esp_err_to_name(err));
+                    LogSdHeap("op failed");
                     card.Unmount();
                     err = MountCardLocked(card);
                     if (err == ESP_OK) {
