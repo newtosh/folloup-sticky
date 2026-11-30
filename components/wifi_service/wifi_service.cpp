@@ -14,6 +14,7 @@
 
 #include "captive_dns.h"
 #include "cJSON.h"
+#include "esp_attr.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -39,7 +40,22 @@ constexpr const char* kTag = "WifiService";
 constexpr const char* kNvsNamespace = "wifi";
 constexpr const char* kSsidKey = "ssid";
 constexpr const char* kPasswordKey = "password";
-constexpr const char* kApUrl = "http://192.168.4.1";
+// Soft-AP subnet. ESP-IDF's default 192.168.4.1/24 collides with home LANs that use 192.168.4.x
+// (e.g. a 192.168.4.0/22 network whose gateway is 192.168.4.1): the board then has two routes
+// to the same addresses and phones on the AP can't tell the portal from the router. Use an
+// unusual /24 instead, and move to the second one if the station's network overlaps the first.
+struct ApSubnet {
+    uint8_t a, b, c, d;
+};
+constexpr ApSubnet kApSubnets[] = {{192, 168, 71, 1}, {10, 71, 71, 1}};
+constexpr const char* kApUrl = "http://192.168.71.1";  // kApSubnets[0]
+// Automatic reconnects while a phone is on the portal: every attempt is a scan + connect that
+// takes the radio off the AP's channel and competes for internal DMA RAM, which starves the
+// portal's sends. Space them out instead of retrying back to back (~3 s apart).
+constexpr int64_t kReconnectDelayWithApClientFirstUs = 15 * 1000 * 1000;
+constexpr int64_t kReconnectDelayWithApClientStepUs = 5 * 1000 * 1000;
+constexpr int64_t kReconnectDelayWithApClientMaxUs = 30 * 1000 * 1000;
+constexpr int64_t kReconnectDelayScanBusyUs = 5 * 1000 * 1000;
 constexpr int kConnectTimeoutSec = 60;
 // Consecutive automatic reconnect attempts before the loop gives up and waits for the
 // user. Every attempt is a full radio stop/start/connect cycle, so out of range an
@@ -146,6 +162,17 @@ TaskHandle_t s_transition_task = nullptr;
 TaskHandle_t s_callback_task = nullptr;
 esp_timer_handle_t s_connect_timer = nullptr;
 esp_timer_handle_t s_scan_timeout_timer = nullptr;
+esp_timer_handle_t s_reconnect_delay_timer = nullptr;
+// Runs the AP-subnet overlap check after GOT_IP on the esp_timer task (3584 B stack) rather than
+// on the 2304 B system event task.
+esp_timer_handle_t s_ap_subnet_check_timer = nullptr;
+// Bumped by every user action and successful connect; a delayed reconnect only fires if the
+// generation it was scheduled under is still current. Guarded by s_state_mutex.
+uint32_t s_reconnect_generation = 0;
+uint32_t s_reconnect_delay_generation = 0;
+// Current soft-AP address (esp_ip4_addr_t.addr, network byte order) and its kApSubnets index.
+std::atomic<uint32_t> s_ap_ip_addr{0};
+std::atomic<int> s_ap_subnet_index{0};
 esp_netif_t* s_sta_netif = nullptr;
 esp_netif_t* s_ap_netif = nullptr;
 httpd_handle_t s_portal_server = nullptr;
@@ -431,7 +458,10 @@ void UpdateAccessPointIdentity()
 {
     std::lock_guard<std::mutex> lock(s_state_mutex);
     s_ap_ssid = BuildApSsid();
-    s_ap_url = kApUrl;
+    const ApSubnet& subnet = kApSubnets[s_ap_subnet_index.load()];
+    char url[32];
+    std::snprintf(url, sizeof(url), "http://%u.%u.%u.%u", subnet.a, subnet.b, subnet.c, subnet.d);
+    s_ap_url = url;
 }
 
 void StopCaptiveDns();  // defined below, near the captive-portal handlers
@@ -614,13 +644,12 @@ esp_err_t RegisterRoute(httpd_handle_t server, const httpd_uri_t* handler)
 
 // --- Captive portal --------------------------------------------------------------------------
 // A minimal DNS server answers the OS connectivity-check names (captive_dns.h) with the AP IP
-// (192.168.4.1) and NXDOMAIN for everything else, and an httpd 404 handler 302-redirects any
+// (kApSubnets, normally 192.168.71.1) and NXDOMAIN for everything else, and an httpd 404 handler 302-redirects any
 // unrecognised request (the OS connectivity probes) to the portal.
 // Together these make phones/laptops auto-pop the "Sign in to network" browser on join, instead of
 // the user having to type the IP.
 
 constexpr uint16_t kCaptiveDnsPort = 53;
-constexpr const char* kApRedirectUrl = "http://192.168.4.1/";
 
 // The DNS task is created once, with its stack in PSRAM, and then lives for the rest of the boot:
 // it opens its socket while the portal is wanted and closes it (and idles) when it isn't. That
@@ -783,9 +812,12 @@ void CaptiveDnsTask(void*)
             continue;  // recv timeout (SO_RCVTIMEO) or a malformed/too-short query
         }
 
-        static constexpr uint8_t kPortalIp[4] = {192, 168, 4, 1};
+        const uint32_t ap_ip = s_ap_ip_addr.load(std::memory_order_relaxed);  // network order
+        const uint8_t portal_ip[4] = {static_cast<uint8_t>(ap_ip), static_cast<uint8_t>(ap_ip >> 8),
+                                      static_cast<uint8_t>(ap_ip >> 16),
+                                      static_cast<uint8_t>(ap_ip >> 24)};
         const captive_dns::Result reply =
-            captive_dns::BuildResponse(rx, len, tx, sizeof(tx), kPortalIp);
+            captive_dns::BuildResponse(rx, len, tx, sizeof(tx), portal_ip);
         if (reply.verdict == captive_dns::Verdict::kDrop) {
             continue;
         }
@@ -800,11 +832,14 @@ void CaptiveDnsTask(void*)
         if (captive_host || query_number <= kDiagLogFirstDnsQueries || query_number % 50 == 0) {
             char from[16] = {};
             inet_ntoa_r(client.sin_addr, from, sizeof(from));
+            char answer[16];
+            std::snprintf(answer, sizeof(answer), "%u.%u.%u.%u", portal_ip[0], portal_ip[1],
+                          portal_ip[2], portal_ip[3]);
             ESP_LOGI(kTag, "DNS #%lu from %s qtype=%u %.96s -> %s",
                      static_cast<unsigned long>(query_number), from,
                      static_cast<unsigned>(reply.qtype), reply.name,
                      reply.verdict == captive_dns::Verdict::kAnswerA
-                         ? "192.168.4.1"
+                         ? answer
                          : captive_dns::VerdictName(reply.verdict));
         }
 
@@ -846,7 +881,12 @@ void StopCaptiveDns()
 esp_err_t HandleCaptivePortalRedirect(httpd_req_t* request, httpd_err_code_t)
 {
     httpd_resp_set_status(request, "302 Found");
-    httpd_resp_set_hdr(request, "Location", kApRedirectUrl);
+    const uint32_t ap_ip = s_ap_ip_addr.load(std::memory_order_relaxed);  // network order
+    char location[32];  // httpd keeps the pointer until the send below
+    std::snprintf(location, sizeof(location), "http://%u.%u.%u.%u/", static_cast<unsigned>(ap_ip & 0xff),
+                  static_cast<unsigned>((ap_ip >> 8) & 0xff), static_cast<unsigned>((ap_ip >> 16) & 0xff),
+                  static_cast<unsigned>(ap_ip >> 24));
+    httpd_resp_set_hdr(request, "Location", location);
     // The connectivity-check hostnames resolve to us, so phones aim their probes (and any other
     // HTTP that reaches us) at this server. Don't let those keep-alive sockets
     // squat on the small session table: close each redirected connection once it is answered.
@@ -1242,6 +1282,82 @@ void OnApLeaseEvent(void*, esp_event_base_t, int32_t, void* event_data)
     ESP_LOGI(kTag, "AP DHCP lease: " IPSTR " -> " MACSTR, IP2STR(&event->ip), MAC2STR(event->mac));
 }
 
+// Sets the soft-AP address and restarts its DHCP server (which also hands out this address as
+// the DNS server, CONFIG_LWIP_DHCPS_ADD_DNS). Safe before and after the AP has started.
+bool ApplyApSubnet(int index)
+{
+    if (s_ap_netif == nullptr) {
+        return false;
+    }
+    const ApSubnet& subnet = kApSubnets[index];
+    esp_netif_ip_info_t ip_info = {};
+    ip_info.ip.addr = ESP_IP4TOADDR(subnet.a, subnet.b, subnet.c, subnet.d);
+    ip_info.gw.addr = ip_info.ip.addr;
+    ip_info.netmask.addr = ESP_IP4TOADDR(255, 255, 255, 0);
+    esp_err_t err = esp_netif_dhcps_stop(s_ap_netif);
+    if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
+        ESP_LOGW(kTag, "AP subnet: dhcps_stop failed: %s", esp_err_to_name(err));
+    }
+    err = esp_netif_set_ip_info(s_ap_netif, &ip_info);
+    const esp_err_t start_err = esp_netif_dhcps_start(s_ap_netif);
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "AP subnet: set_ip_info " IPSTR " failed: %s", IP2STR(&ip_info.ip),
+                 esp_err_to_name(err));
+        return false;
+    }
+    if (start_err != ESP_OK && start_err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) {
+        ESP_LOGW(kTag, "AP subnet: dhcps_start failed: %s", esp_err_to_name(start_err));
+    }
+    s_ap_ip_addr.store(ip_info.ip.addr);
+    s_ap_subnet_index.store(index);
+    UpdateAccessPointIdentity();
+    ESP_LOGI(kTag, "AP subnet " IPSTR "/24 (portal http://" IPSTR "/)", IP2STR(&ip_info.ip),
+             IP2STR(&ip_info.ip));
+    return true;
+}
+
+bool SubnetsOverlap(uint32_t ip_a, uint32_t mask_a, uint32_t ip_b, uint32_t mask_b)
+{
+    const uint32_t mask = mask_a & mask_b;  // the wider of the two networks
+    return (ip_a & mask) == (ip_b & mask);
+}
+
+// If the station's network overlaps the soft-AP's /24, move the AP to the other subnet and
+// disconnect AP clients so they rejoin and pick up a lease on the new subnet.
+void EnsureApSubnetClearOfStation()
+{
+    if (s_sta_netif == nullptr || s_ap_netif == nullptr) {
+        return;
+    }
+    esp_netif_ip_info_t sta = {};
+    if (esp_netif_get_ip_info(s_sta_netif, &sta) != ESP_OK || sta.ip.addr == 0) {
+        return;
+    }
+    const uint32_t ap_mask = ESP_IP4TOADDR(255, 255, 255, 0);
+    const int current = s_ap_subnet_index.load();
+    const ApSubnet& cur = kApSubnets[current];
+    if (!SubnetsOverlap(ESP_IP4TOADDR(cur.a, cur.b, cur.c, cur.d), ap_mask, sta.ip.addr,
+                        sta.netmask.addr)) {
+        return;
+    }
+    const int other = current == 0 ? 1 : 0;
+    const ApSubnet& alt = kApSubnets[other];
+    if (SubnetsOverlap(ESP_IP4TOADDR(alt.a, alt.b, alt.c, alt.d), ap_mask, sta.ip.addr,
+                       sta.netmask.addr)) {
+        ESP_LOGW(kTag, "Station network " IPSTR "/" IPSTR " overlaps both AP subnets; keeping %u.%u.%u.%u",
+                 IP2STR(&sta.ip), IP2STR(&sta.netmask), cur.a, cur.b, cur.c, cur.d);
+        return;
+    }
+    ESP_LOGW(kTag, "Station network " IPSTR "/" IPSTR " overlaps the AP subnet; moving the AP to %u.%u.%u.%u",
+             IP2STR(&sta.ip), IP2STR(&sta.netmask), alt.a, alt.b, alt.c, alt.d);
+    if (ApplyApSubnet(other)) {
+        wifi_mode_t mode = WIFI_MODE_NULL;
+        if (esp_wifi_get_mode(&mode) == ESP_OK && mode == WIFI_MODE_APSTA) {
+            esp_wifi_deauth_sta(0);  // all AP clients: rejoin -> new DHCP lease
+        }
+    }
+}
+
 void InitializeStack()
 {
     if (s_stack_initialized) {
@@ -1253,6 +1369,7 @@ void InitializeStack()
 
     s_sta_netif = esp_netif_create_default_wifi_sta();
     s_ap_netif = esp_netif_create_default_wifi_ap();
+    ApplyApSubnet(s_ap_subnet_index.load());
 
     wifi_init_config_t wifi_init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&wifi_init));
@@ -1853,6 +1970,77 @@ void HandleScanDoneEvent(void* event_data)
            success ? "NETWORK_SCAN_COMPLETE" : "SCAN_FAILED");
 }
 
+// 0 = reconnect now. With the AP on and a phone attached: 15 s, then +5 s per attempt, max 30 s.
+int64_t ReconnectDelayForApClientsUs(int attempt)
+{
+    bool ap_mode = false;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        ap_mode = s_access_point_mode;
+    }
+    if (!ap_mode) {
+        return 0;
+    }
+    EXT_RAM_BSS_ATTR static wifi_sta_list_t stations;  // event task only; keep it off its stack
+    if (esp_wifi_ap_get_sta_list(&stations) != ESP_OK || stations.num <= 0) {
+        return 0;
+    }
+    const int64_t delay = kReconnectDelayWithApClientFirstUs +
+                          static_cast<int64_t>(attempt > 1 ? attempt - 1 : 0) *
+                              kReconnectDelayWithApClientStepUs;
+    return delay < kReconnectDelayWithApClientMaxUs ? delay : kReconnectDelayWithApClientMaxUs;
+}
+
+void ScheduleDelayedReconnect(int64_t delay_us)
+{
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        s_reconnect_delay_generation = s_reconnect_generation;
+    }
+    esp_timer_stop(s_reconnect_delay_timer);  // ESP_ERR_INVALID_STATE if idle: fine
+    if (esp_timer_start_once(s_reconnect_delay_timer, static_cast<uint64_t>(delay_us)) != ESP_OK) {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        s_reconnecting = false;
+        ESP_LOGW(kTag, "Delayed reconnect timer failed to start");
+    }
+}
+
+// Any user action or a successful connect supersedes a pending delayed reconnect.
+void CancelDelayedReconnect()
+{
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        ++s_reconnect_generation;
+        s_reconnecting = false;  // as before throttling: the user's request runs as a fresh attempt
+    }
+    if (s_reconnect_delay_timer != nullptr) {
+        esp_timer_stop(s_reconnect_delay_timer);
+    }
+}
+
+void OnReconnectDelayElapsed(void*)
+{
+    bool fire = false;
+    bool scan_busy = false;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        fire = s_reconnecting && s_reconnect_delay_generation == s_reconnect_generation;
+        scan_busy = s_scan_snapshot.state == ScanState::kRunning;
+    }
+    if (!fire) {
+        return;
+    }
+    if (scan_busy) {  // don't abort the portal's network scan; try again shortly
+        esp_timer_start_once(s_reconnect_delay_timer, kReconnectDelayScanBusyUs);
+        return;
+    }
+    if (!QueueTransition(TransitionRequest::kStartStation)) {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        s_reconnecting = false;
+        ESP_LOGW(kTag, "Wi-Fi reconnect queue request failed");
+    }
+}
+
 void HandleWifiEvent(int32_t event_id, void* event_data)
 {
     if (event_id == WIFI_EVENT_AP_STACONNECTED || event_id == WIFI_EVENT_AP_STADISCONNECTED) {
@@ -1918,7 +2106,12 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
                          "Wi-Fi disconnected; scheduling reconnect %d/%d to ssid=%s",
                          attempt, kMaxReconnectAttempts,
                          reconnect_ssid.empty() ? "<unknown>" : reconnect_ssid.c_str());
-                if (!QueueTransition(TransitionRequest::kStartStation)) {
+                const int64_t delay_us = ReconnectDelayForApClientsUs(attempt);
+                if (delay_us > 0) {
+                    ScheduleDelayedReconnect(delay_us);
+                    ESP_LOGI(kTag, "AP client connected: reconnect %d/%d delayed %d s", attempt,
+                             kMaxReconnectAttempts, static_cast<int>(delay_us / 1000000));
+                } else if (!QueueTransition(TransitionRequest::kStartStation)) {
                     std::lock_guard<std::mutex> lock(s_state_mutex);
                     s_reconnecting = false;
                     ESP_LOGW(kTag, "Wi-Fi reconnect queue request failed");
@@ -1945,6 +2138,9 @@ void HandleIpEvent(int32_t event_id, void* event_data)
     }
 
     CheckOrAbort(esp_timer_stop(s_connect_timer), "esp_timer_stop");
+    CancelDelayedReconnect();
+    esp_timer_stop(s_ap_subnet_check_timer);  // ESP_ERR_INVALID_STATE if idle: fine
+    esp_timer_start_once(s_ap_subnet_check_timer, 100 * 1000);
     Credentials credentials_to_persist = {};
     bool persist_credentials = false;
     {
@@ -1997,6 +2193,24 @@ esp_err_t Init()
         .skip_unhandled_events = true,
     };
     ESP_ERROR_CHECK(esp_timer_create(&scan_timer_args, &s_scan_timeout_timer));
+
+    esp_timer_create_args_t reconnect_timer_args = {
+        .callback = OnReconnectDelayElapsed,
+        .arg = nullptr,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "wifi_reconnect_delay",
+        .skip_unhandled_events = true,
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&reconnect_timer_args, &s_reconnect_delay_timer));
+
+    esp_timer_create_args_t subnet_timer_args = {
+        .callback = [](void*) { EnsureApSubnetClearOfStation(); },
+        .arg = nullptr,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "wifi_ap_subnet",
+        .skip_unhandled_events = true,
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&subnet_timer_args, &s_ap_subnet_check_timer));
 
     s_transition_queue = xQueueCreate(kTransitionQueueDepth, sizeof(TransitionRequest));
     if (s_transition_queue == nullptr) {
@@ -2062,6 +2276,7 @@ void SetPortalRouteRegistrar(PortalRouteRegistrar registrar, void* context)
 
 void SetWifiEnabled(bool enabled)
 {
+    CancelDelayedReconnect();
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
         s_wifi_enabled = enabled;
@@ -2073,6 +2288,7 @@ void SetWifiEnabled(bool enabled)
 
 void SetAccessPointEnabled(bool enabled)
 {
+    CancelDelayedReconnect();
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
         s_access_point_mode = enabled;
@@ -2097,6 +2313,7 @@ bool ConnectToNetwork(const std::string& ssid, const std::string& password, bool
         return false;
     }
 
+    CancelDelayedReconnect();
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
         s_wifi_enabled = true;
@@ -2112,6 +2329,7 @@ bool ConnectToNetwork(const std::string& ssid, const std::string& password, bool
 
 bool DisconnectFromNetwork(bool clear_saved_credentials)
 {
+    CancelDelayedReconnect();
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
         s_clear_saved_credentials_on_disconnect = clear_saved_credentials;
