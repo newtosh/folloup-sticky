@@ -167,6 +167,9 @@ footer_runtime::LayoutState FooterLayoutForScreen(display_service::ScreenId scre
     layout.show_home = true;
     // Sticky button sits left of Home; it opens the follow-up sticky-note overlay from any page.
     layout.show_sticky = true;
+    // Mute toggle sits right of Home on the dashboard only (the other pages' navigation models
+    // have no Mute slot).
+    layout.show_mute = screen == display_service::ScreenId::kHome;
     layout.show_mic = true;
     return layout;
 }
@@ -655,6 +658,18 @@ app_interaction::InputResult HandleFooterActivate(footer_runtime::FooterFocusIte
             // refresh + feedback, and there is no underlying screen change, so return directly.
             ShowFollowUpStickyNotes();
             return result;
+        case footer_runtime::FooterFocusItem::kMute: {
+            // Toggle system sounds, persist to NVS, and repaint just the footer glyph with a
+            // partial refresh. The click cue is played by the caller after this returns, so it
+            // is silent when muting and audible when unmuting.
+            const bool muted = !feedback_service::IsMuted();
+            (void)feedback_service::SetMuted(muted);
+            result.play_feedback = true;
+            result.feedback_cue = app_interaction::FeedbackCue::kClick;
+            err = footer_runtime::UpdateDisplayStateAndRequestRefresh(
+                display_service::RefreshMode::kPartial);
+            break;
+        }
         case footer_runtime::FooterFocusItem::kFolder:
         case footer_runtime::FooterFocusItem::kMic:
         case footer_runtime::FooterFocusItem::kNone:

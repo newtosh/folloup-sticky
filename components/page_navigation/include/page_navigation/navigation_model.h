@@ -76,6 +76,7 @@ enum class NavigationItemRole : uint8_t {
     kOnboardingPageClose,
     kOnboardingPagePrev,
     kOnboardingPageNext,
+    kFooterMute,
 };
 
 struct NavigationItemDescriptor {

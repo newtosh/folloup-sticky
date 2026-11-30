@@ -21,6 +21,7 @@ enum class FooterFocusItem : uint8_t {
     kFolder,
     kMic,
     kSticky,
+    kMute,
 };
 
 struct LayoutState {
@@ -32,6 +33,7 @@ struct LayoutState {
     bool show_folder = false;
     bool show_mic = true;
     bool show_sticky = false;
+    bool show_mute = false;
 };
 
 // Future page ports should project shared page focus into this state instead of

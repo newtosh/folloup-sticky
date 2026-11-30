@@ -2,6 +2,7 @@
 
 #include "esp_check.h"
 #include "esp_log.h"
+#include "feedback_service.h"
 #include "project_assets.h"
 #include "recording_service.h"
 #include "ui_refresh_runtime.h"
@@ -33,6 +34,9 @@ const EmbeddedImageAsset* FooterIcon(FooterFocusItem item)
             return project_assets::GetIcon(EmbeddedIconId::kFolder);
         case FooterFocusItem::kSticky:
             return project_assets::GetIcon(EmbeddedIconId::kSticky);
+        case FooterFocusItem::kMute:
+            // Reuses the existing audio waveform icon; the muted state adds a slash at draw time.
+            return project_assets::GetIcon(EmbeddedIconId::kAudio);
         case FooterFocusItem::kMic:
         case FooterFocusItem::kNone:
         default:
@@ -52,6 +56,7 @@ void ApplyProjectedSelection(epaper_ui::GlobalFooterState* state, FooterFocusIte
     state->time.selected = focused_item == FooterFocusItem::kTime;
     state->folder.selected = focused_item == FooterFocusItem::kFolder;
     state->sticky.selected = focused_item == FooterFocusItem::kSticky;
+    state->mute.selected = focused_item == FooterFocusItem::kMute;
     state->mic.selected = focused_item == FooterFocusItem::kMic;
 }
 
@@ -75,7 +80,8 @@ bool LayoutStateEquals(const LayoutState& lhs, const LayoutState& rhs)
     return lhs.visible == rhs.visible && lhs.show_home == rhs.show_home &&
            lhs.show_settings == rhs.show_settings && lhs.show_wifi == rhs.show_wifi &&
            lhs.show_time == rhs.show_time && lhs.show_folder == rhs.show_folder &&
-           lhs.show_mic == rhs.show_mic && lhs.show_sticky == rhs.show_sticky;
+           lhs.show_mic == rhs.show_mic && lhs.show_sticky == rhs.show_sticky &&
+           lhs.show_mute == rhs.show_mute;
 }
 
 void AdvanceInteractionGenerationLocked()
@@ -153,6 +159,10 @@ epaper_ui::GlobalFooterState BuildState()
 
     state.sticky.visible = layout.show_sticky;
     state.sticky.icon = FooterIcon(FooterFocusItem::kSticky);
+
+    state.mute.visible = layout.show_mute;
+    state.mute.icon = FooterIcon(FooterFocusItem::kMute);
+    state.mute.slashed = feedback_service::IsMuted();
 
     state.mic.visible = layout.show_mic;
     state.mic.idle_icon = project_assets::GetIcon(EmbeddedIconId::kMicOff);

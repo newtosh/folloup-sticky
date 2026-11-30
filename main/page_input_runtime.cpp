@@ -1686,6 +1686,16 @@ ButtonResult HandleButtonEventForCurrentScreen(const button_service::ButtonEvent
         result.interaction_result = MakeConsumedResult(true);
         result.footer_item = footer_runtime::FooterFocusItem::kSticky;
     }
+    // The Mute footer button (dashboard only) is handled the same way. No click here: the
+    // footer handler plays its cue after toggling, so muting is silent and unmuting clicks.
+    if (!result.handled && button_service::IsPrimaryButton(event.button) &&
+        event.event == button_service::ButtonEvent::kSingleClick &&
+        BuildFooterProjectionForScreen(screen).focused_item ==
+            footer_runtime::FooterFocusItem::kMute) {
+        result.handled = true;
+        result.interaction_result = MakeConsumedResult(false);
+        result.footer_item = footer_runtime::FooterFocusItem::kMute;
+    }
     return result;
 }
 

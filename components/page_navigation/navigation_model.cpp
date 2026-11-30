@@ -146,6 +146,8 @@ NavigationModel BuildDashboardPageNavigationModel()
     AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterTime, 3);
     AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSticky, 4);
     AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterHome, 0);
+    // Mute toggle: dashboard only, last in the footer row (right of Home).
+    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterMute, 5);
     return model;
 }
 

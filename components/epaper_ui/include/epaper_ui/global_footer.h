@@ -18,12 +18,15 @@ enum class GlobalFooterItemId : uint8_t {
     kFolder,
     kMic,
     kSticky,
+    kMute,
 };
 
 struct FooterButtonState {
     bool visible = false;
     bool selected = false;
     const EmbeddedImageAsset* icon = nullptr;
+    // Draw a diagonal slash across the icon (used for the muted state of the Mute button).
+    bool slashed = false;
 };
 
 struct FooterMicState {
@@ -42,6 +45,7 @@ struct GlobalFooterState {
     FooterButtonState time = {};
     FooterButtonState folder = {};
     FooterButtonState sticky = {};
+    FooterButtonState mute = {};
     FooterMicState mic = {};
 };
 
