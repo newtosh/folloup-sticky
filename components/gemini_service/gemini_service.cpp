@@ -15,6 +15,7 @@
 
 #include "cJSON.h"
 #include "esp_attr.h"
+#include "ext_ram_bss.h"
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
@@ -81,6 +82,7 @@ std::mutex s_mutex;
 // Last failed call, for /api/status. PSRAM (Issue #3); a spinlock because it is written from the
 // auth / summary / transcription workers and read by the httpd task.
 EXT_RAM_BSS_ATTR LastFailure s_last_failure;
+FOLLOUP_EXT_RAM_BSS_CHECK(s_last_failure);
 portMUX_TYPE s_last_failure_lock = portMUX_INITIALIZER_UNLOCKED;
 int64_t s_last_auth_retry_us = 0;
 

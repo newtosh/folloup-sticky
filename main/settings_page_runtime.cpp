@@ -2,9 +2,11 @@
 
 #include <climits>
 #include <mutex>
+#include <new>
 
-#include "esp_attr.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "ext_ram_bss.h"
 #include "feedback_service.h"
 #include "gemini_service.h"
 #include "page_navigation/navigation_model.h"
@@ -25,11 +27,42 @@ namespace {
 constexpr const char* kTag = "SettingsPageRuntime";
 
 std::mutex s_mutex;
-// Issue #3 (internal RAM is tight): the coordinator, the live-value scratch and the built page
-// state live in PSRAM. Only the display task and the callers below touch them, under s_mutex.
-EXT_RAM_BSS_ATTR SettingsPageCoordinator s_coordinator;
-EXT_RAM_BSS_ATTR SettingsInputs s_inputs;
-EXT_RAM_BSS_ATTR epaper_ui::SettingsPageState s_page_state;
+// Issue #3: these hold std::string / std::vector, so they cannot live in
+// EXT_RAM_BSS (zero-fill, no constructor). Allocated in PSRAM and placement-new'd
+// by Init(). Null until then; every public entry checks ReadyLocked().
+SettingsPageCoordinator* s_coordinator = nullptr;
+SettingsInputs* s_inputs = nullptr;
+epaper_ui::SettingsPageState* s_page_state = nullptr;
+static_assert(!ext_ram_bss::IsSafe<SettingsPageCoordinator>());
+static_assert(!ext_ram_bss::IsSafe<SettingsInputs>());
+static_assert(!ext_ram_bss::IsSafe<epaper_ui::SettingsPageState>());
+
+template <typename T>
+T* NewInPsram()
+{
+    void* memory = heap_caps_aligned_alloc(alignof(T), sizeof(T),
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (memory == nullptr) {
+        return nullptr;
+    }
+    return new (memory) T();
+}
+
+template <typename T>
+void FreeInPsram(T* object)
+{
+    if (object == nullptr) {
+        return;
+    }
+    object->~T();
+    heap_caps_free(object);
+}
+
+bool ReadyLocked()
+{
+    return s_coordinator != nullptr;
+}
+
 int32_t s_interaction_generation = 1;
 bool s_has_pending_section = false;
 SettingsSection s_pending_section = SettingsSection::kRoot;
@@ -85,7 +118,7 @@ page_navigation::NavigationItemRole FooterRoleForFooterItem(footer_runtime::Foot
 footer_runtime::FooterFocusItem FooterItemForFocusIndex(int focus_index)
 {
     const page_navigation::PageFocusProjection projection =
-        page_navigation::ProjectPageFocus(s_coordinator.navigation_model(),
+        page_navigation::ProjectPageFocus(s_coordinator->navigation_model(),
                                           page_navigation::NavigationItemSection::kSettingsPageMenu,
                                           focus_index,
                                           -1,
@@ -96,7 +129,7 @@ footer_runtime::FooterFocusItem FooterItemForFocusIndex(int focus_index)
 footer_runtime::ProjectionState BuildFooterProjectionStateLocked()
 {
     footer_runtime::ProjectionState state = {};
-    state.focused_item = FooterItemForFocusIndex(s_coordinator.focus().index());
+    state.focused_item = FooterItemForFocusIndex(s_coordinator->focus().index());
     return state;
 }
 
@@ -108,8 +141,8 @@ bool SectionShowsStorage(SettingsSection section)
 // Live values for the rows, gathered into the PSRAM scratch (no large stack temporaries).
 void GatherInputsLocked()
 {
-    SettingsInputs& in = s_inputs;
-    const SettingsSection section = s_coordinator.section();
+    SettingsInputs& in = *s_inputs;
+    const SettingsSection section = s_coordinator->section();
     in.wifi = wifi_service::GetUiState();
     in.storage = storage_service::GetSnapshot();
     in.has_storage_stats = false;
@@ -139,19 +172,44 @@ void GatherInputsLocked()
 
 void ShowLocked(SettingsSection section, SettingsAction focus_action)
 {
-    s_coordinator.Show(section, focus_action);
+    s_coordinator->Show(section, focus_action);
     AdvanceInteractionGenerationLocked();
     ESP_LOGI(kTag, "Settings section: %s", SettingsPageCoordinator::SectionName(section));
 }
 
 }  // namespace
 
+esp_err_t Init()
+{
+    std::lock_guard<std::mutex> lock(s_mutex);
+    if (ReadyLocked()) {
+        return ESP_OK;
+    }
+    SettingsPageCoordinator* coordinator = NewInPsram<SettingsPageCoordinator>();
+    SettingsInputs* inputs = NewInPsram<SettingsInputs>();
+    epaper_ui::SettingsPageState* page_state = NewInPsram<epaper_ui::SettingsPageState>();
+    if (coordinator == nullptr || inputs == nullptr || page_state == nullptr) {
+        FreeInPsram(coordinator);
+        FreeInPsram(inputs);
+        FreeInPsram(page_state);
+        ESP_LOGE(kTag, "Settings page state alloc failed");
+        return ESP_ERR_NO_MEM;
+    }
+    s_coordinator = coordinator;
+    s_inputs = inputs;
+    s_page_state = page_state;
+    return ESP_OK;
+}
+
 esp_err_t UpdateDisplayState()
 {
     std::lock_guard<std::mutex> lock(s_mutex);
+    if (!ReadyLocked()) {
+        return ESP_ERR_INVALID_STATE;
+    }
     GatherInputsLocked();
-    s_coordinator.BuildState(s_inputs, &s_page_state);
-    return display_service::SetSettingsPageState(s_page_state);
+    s_coordinator->BuildState(*s_inputs, s_page_state);
+    return display_service::SetSettingsPageState(*s_page_state);
 }
 
 esp_err_t UpdateDisplayStateAndRequestRefresh(display_service::RefreshMode refresh_mode)
@@ -175,12 +233,15 @@ page_actions::FocusMoveOutcome MoveFocus(int delta)
     footer_runtime::FooterFocusItem new_footer = footer_runtime::FooterFocusItem::kNone;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        old_footer = FooterItemForFocusIndex(s_coordinator.focus().index());
-        result = settings_page_interactions::HandleMoveFocus(s_coordinator, delta);
+        if (!ReadyLocked()) {
+            return result;
+        }
+        old_footer = FooterItemForFocusIndex(s_coordinator->focus().index());
+        result = settings_page_interactions::HandleMoveFocus(*s_coordinator, delta);
         if (!result.handled) {
             return result;
         }
-        new_footer = FooterItemForFocusIndex(s_coordinator.focus().index());
+        new_footer = FooterItemForFocusIndex(s_coordinator->focus().index());
     }
 
     result.sync_footer_projection = old_footer != new_footer;
@@ -190,17 +251,20 @@ page_actions::FocusMoveOutcome MoveFocus(int delta)
 settings_page_interactions::ActivateResult ActivateFocusedItem()
 {
     std::lock_guard<std::mutex> lock(s_mutex);
+    if (!ReadyLocked()) {
+        return {};
+    }
     settings_page_interactions::ActivateResult result =
-        settings_page_interactions::HandlePrimaryActivate(s_coordinator);
+        settings_page_interactions::HandlePrimaryActivate(*s_coordinator);
     if (result.intent == settings_page_interactions::ActivateIntent::kClearGeminiKey &&
         gemini_service::GetSnapshot().settings.has_stored_api_key) {
         // Two presses: the first arms the button, the second clears. With no stored key the
         // intent goes through and the page explains why there is nothing to clear.
-        if (!s_coordinator.clear_key_armed()) {
-            s_coordinator.set_clear_key_armed(true);
+        if (!s_coordinator->clear_key_armed()) {
+            s_coordinator->set_clear_key_armed(true);
             result.intent = settings_page_interactions::ActivateIntent::kRefresh;
         } else {
-            s_coordinator.set_clear_key_armed(false);
+            s_coordinator->set_clear_key_armed(false);
         }
     }
     return result;
@@ -209,6 +273,9 @@ settings_page_interactions::ActivateResult ActivateFocusedItem()
 footer_runtime::ProjectionState BuildFooterProjectionState()
 {
     std::lock_guard<std::mutex> lock(s_mutex);
+    if (!ReadyLocked()) {
+        return {};
+    }
     return BuildFooterProjectionStateLocked();
 }
 
@@ -224,15 +291,18 @@ page_actions::FocusUpdateOutcome FocusFooterItem(footer_runtime::FooterFocusItem
     footer_runtime::FooterFocusItem new_footer = footer_runtime::FooterFocusItem::kNone;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        const int focus_index = s_coordinator.navigation_model().IndexOfRole(role);
+        if (!ReadyLocked()) {
+            return result;
+        }
+        const int focus_index = s_coordinator->navigation_model().IndexOfRole(role);
         if (focus_index < 0) {
             return result;
         }
-        old_footer = FooterItemForFocusIndex(s_coordinator.focus().index());
-        if (!s_coordinator.SetFocusIndex(focus_index)) {
+        old_footer = FooterItemForFocusIndex(s_coordinator->focus().index());
+        if (!s_coordinator->SetFocusIndex(focus_index)) {
             return result;
         }
-        new_footer = FooterItemForFocusIndex(s_coordinator.focus().index());
+        new_footer = FooterItemForFocusIndex(s_coordinator->focus().index());
     }
 
     result.handled = true;
@@ -246,6 +316,9 @@ void ResetFocus()
     footer_runtime::ProjectionState projection = {};
     {
         std::lock_guard<std::mutex> lock(s_mutex);
+        if (!ReadyLocked()) {
+            return;
+        }
         const SettingsSection section =
             s_has_pending_section ? s_pending_section : SettingsSection::kRoot;
         const SettingsAction focus_action =
@@ -270,7 +343,10 @@ void RequestSection(SettingsSection section, SettingsAction focus_action)
 bool RequestParentSection()
 {
     std::lock_guard<std::mutex> lock(s_mutex);
-    const SettingsSection section = s_coordinator.section();
+    if (!ReadyLocked()) {
+        return false;
+    }
+    const SettingsSection section = s_coordinator->section();
     if (section == SettingsSection::kRoot) {
         return false;
     }
@@ -283,7 +359,10 @@ bool RequestParentSection()
 SettingsSection CurrentSection()
 {
     std::lock_guard<std::mutex> lock(s_mutex);
-    return s_coordinator.section();
+    if (!ReadyLocked()) {
+        return SettingsSection::kRoot;
+    }
+    return s_coordinator->section();
 }
 
 }  // namespace settings_page_runtime

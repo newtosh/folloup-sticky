@@ -13,6 +13,11 @@
 
 namespace settings_page_runtime {
 
+// Placement-new the PSRAM page state. Call before any storage or Wi-Fi event
+// can reach UpdateDisplayState. Events that arrive earlier return
+// ESP_ERR_INVALID_STATE and do not touch the unconstructed objects.
+esp_err_t Init();
+
 esp_err_t UpdateDisplayState();
 esp_err_t UpdateDisplayStateAndRequestRefresh(
     display_service::RefreshMode refresh_mode = display_service::RefreshMode::kPartial);

@@ -5,6 +5,7 @@
 #include <cstdio>
 
 #include "esp_attr.h"
+#include "ext_ram_bss.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -131,6 +132,7 @@ int RobustSend(httpd_handle_t, int fd, const char* buf, size_t len, int)
     // Only the httpd task sends, so one static line buffer in PSRAM .bss is enough and keeps
     // this off the 4 KB httpd stack (we're already deep inside httpd_resp_send here).
     EXT_RAM_BSS_ATTR static char heap[256];
+    FOLLOUP_EXT_RAM_BSS_CHECK(heap);
     FormatHeap(heap, sizeof(heap));
     ESP_LOGW(kTag,
              "send gave up fd=%d sent=%u/%u B result=%s after %lld ms (longest wait %lld ms, "
