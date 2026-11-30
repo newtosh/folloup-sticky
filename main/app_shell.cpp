@@ -2092,7 +2092,13 @@ void Run()
     power_service::LogDebugStatus();
     InitFeedbackService();
     // On this board the SD card needs to enter and stay in SPI mode before
-    // the shared-bus display path is brought up.
+    // the shared-bus display path is brought up. Settings state has to exist
+    // first: storage init emits a mount event that syncs the Settings page.
+    const esp_err_t settings_state_err = settings_page_runtime::Init();
+    if (settings_state_err != ESP_OK) {
+        ESP_LOGW(kTag, "Settings page state init failed: %s",
+                 esp_err_to_name(settings_state_err));
+    }
     InitStorageService();
     InitDisplayService();
     InitUiRefreshRuntime();

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <string_view>
 
 #include "design_tokens.h"
@@ -13,7 +14,6 @@
 #include "epaper_ui/lock_screen.h"
 #include "epaper_ui/power_screen.h"
 #include "epaper_ui/settings_page.h"
-#include "esp_attr.h"
 #include "epaper_ui/card_modal.h"
 #include "epaper_ui/sticky_note.h"
 #include "epaper_ui/toast.h"
@@ -29,7 +29,9 @@
 #include "epaper_ui/wifi_page.h"
 #include "epaper_panel.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "ext_ram_bss.h"
 #include "followup_task_config.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -84,10 +86,22 @@ std::atomic<bool> s_refresh_in_progress = false;
 std::atomic<ScreenId> s_current_screen = ScreenId::kHome;
 epaper_ui::StatusBarState s_status_bar_state = {};
 epaper_ui::GlobalFooterState s_global_footer_state = {};
-// The Settings list state (~0.7 KB of row text) lives in PSRAM (Issue #3): the published copy
-// here and the render copy below, which is kept out of RenderSnapshot for that reason.
-EXT_RAM_BSS_ATTR epaper_ui::SettingsPageState s_settings_page_state;
-EXT_RAM_BSS_ATTR epaper_ui::SettingsPageState s_settings_page_render_state;
+// SettingsPageState contains SdStatusState::free_space_text (std::string). EXT_RAM_BSS
+// would leave that string unconstructed. PSRAM, placement-new'd at the start of Init().
+epaper_ui::SettingsPageState* s_settings_page_state = nullptr;
+epaper_ui::SettingsPageState* s_settings_page_render_state = nullptr;
+static_assert(!ext_ram_bss::IsSafe<epaper_ui::SettingsPageState>());
+
+template <typename T>
+T* NewInPsram()
+{
+    void* memory = heap_caps_aligned_alloc(alignof(T), sizeof(T),
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (memory == nullptr) {
+        return nullptr;
+    }
+    return new (memory) T();
+}
 epaper_ui::WifiPageState s_wifi_page_state = {};
 epaper_ui::TimePageState s_time_page_state = {};
 epaper_ui::DashboardPageState s_dashboard_page_state = {};
@@ -184,7 +198,7 @@ const RenderSnapshot& CaptureRenderSnapshot()
     RenderSnapshot& snapshot = s_render_snapshot;
     snapshot.status_bar = s_status_bar_state;
     snapshot.global_footer = s_global_footer_state;
-    s_settings_page_render_state = s_settings_page_state;
+    *s_settings_page_render_state = *s_settings_page_state;
     snapshot.wifi_page = s_wifi_page_state;
     snapshot.time_page = s_time_page_state;
     snapshot.dashboard_page = s_dashboard_page_state;
@@ -368,7 +382,7 @@ void DrawSettingsUnderlay(uint8_t* framebuffer, const RenderSnapshot& snapshot)
                                 WAVESHARE_EPD_HEIGHT,
                                 kPortraitWidth,
                                 kPortraitHeight,
-                                s_settings_page_render_state,
+                                *s_settings_page_render_state,
                                 snapshot.status_bar,
                                 snapshot.global_footer);
 }
@@ -1248,6 +1262,17 @@ esp_err_t Init()
         return ESP_OK;
     }
 
+    if (s_settings_page_state == nullptr) {
+        s_settings_page_state = NewInPsram<epaper_ui::SettingsPageState>();
+    }
+    if (s_settings_page_render_state == nullptr) {
+        s_settings_page_render_state = NewInPsram<epaper_ui::SettingsPageState>();
+    }
+    if (s_settings_page_state == nullptr || s_settings_page_render_state == nullptr) {
+        ESP_LOGE(kTag, "Settings page state alloc failed");
+        return ESP_ERR_NO_MEM;
+    }
+
     // The EPD owns SPI3 and is powered from the AXP2101 rails, so there is no
     // shared SPI bus to bring up and no GPIO power-enable — the panel initializes
     // its own bus in EpaperPanel::Initialize().
@@ -1316,7 +1341,7 @@ esp_err_t SetSettingsPageState(const epaper_ui::SettingsPageState& state)
     }
 
     std::lock_guard<std::mutex> lock(s_state_mutex);
-    s_settings_page_state = state;
+    *s_settings_page_state = state;
     return ESP_OK;
 }
 

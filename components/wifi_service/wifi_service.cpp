@@ -15,6 +15,7 @@
 #include "captive_dns.h"
 #include "cJSON.h"
 #include "esp_attr.h"
+#include "ext_ram_bss.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -2059,6 +2060,7 @@ int64_t ReconnectDelayForApClientsUs(int attempt)
         return 0;
     }
     EXT_RAM_BSS_ATTR static wifi_sta_list_t stations;  // event task only; keep it off its stack
+    FOLLOUP_EXT_RAM_BSS_CHECK(stations);
     if (esp_wifi_ap_get_sta_list(&stations) != ESP_OK || stations.num <= 0) {
         return 0;
     }
