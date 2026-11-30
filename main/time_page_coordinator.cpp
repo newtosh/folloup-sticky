@@ -192,6 +192,8 @@ epaper_ui::TimePageState TimePageCoordinator::BuildState() const
 {
     epaper_ui::TimePageState state = {};
     state.navigation_focus_index = focus_.index();
+    state.show_back = true;
+    state.back_selected = IsRoleFocused(NavigationItemRole::kTimePageBack);
 
     state.timezone.label_text = "Timezone";
     state.timezone.placeholder_text = "Select timezone";

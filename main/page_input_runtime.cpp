@@ -2,6 +2,8 @@
 
 #include "epaper_ui/toast.h"
 
+#include "feedback_service.h"
+
 #include "dashboard_page_interactions.h"
 #include "dashboard_page_runtime.h"
 #include "details_page_interactions.h"
@@ -253,14 +255,29 @@ ButtonResult ApplySettingsActivateResult(const settings_page_interactions::Activ
     callbacks.show_home = [&result]() {
         result.footer_item = footer_runtime::FooterFocusItem::kHome;
     };
+    // Footer Settings jumps to the Settings root (ShowSettingsScreen resets to the root).
+    callbacks.show_settings_root = [&result]() {
+        result.footer_item = footer_runtime::FooterFocusItem::kSettings;
+    };
+    callbacks.navigate_back = [&result]() {
+        result.navigate_back = true;
+    };
+    // Sub-pages are sections of the one Settings screen: request the section, then re-show the
+    // screen through the footer's Settings route (full refresh, focus reset, footer sync).
+    callbacks.open_section = [&result](SettingsSection section) {
+        settings_page_runtime::RequestSection(section);
+        result.footer_item = footer_runtime::FooterFocusItem::kSettings;
+    };
     callbacks.show_wifi = [&result]() {
         result.footer_item = footer_runtime::FooterFocusItem::kWifi;
     };
     callbacks.show_time = [&result]() {
         result.footer_item = footer_runtime::FooterFocusItem::kTime;
     };
-    callbacks.force_refresh = []() {
-        ApplySettingsPageStateUpdate(display_service::RefreshMode::kFull);
+    callbacks.toggle_sounds = []() {
+        // Same NVS audio/muted switch as the Home footer Mute button.
+        (void)feedback_service::SetMuted(!feedback_service::IsMuted());
+        ApplySettingsPageStateUpdate(display_service::RefreshMode::kPartial);
     };
     callbacks.toggle_wifi = []() {
         const wifi_service::UiState state = wifi_service::GetUiState();
@@ -1710,6 +1727,25 @@ ButtonResult HandleButtonEventForCurrentScreen(const button_service::ButtonEvent
         result.handled = true;
         result.interaction_result = MakeConsumedResult(true);
         result.footer_item = footer_runtime::FooterFocusItem::kSticky;
+    }
+    // The Todos footer button is uniform across pages too (always opens Todos).
+    if (!result.handled && button_service::IsPrimaryButton(event.button) &&
+        event.event == button_service::ButtonEvent::kSingleClick &&
+        BuildFooterProjectionForScreen(screen).focused_item ==
+            footer_runtime::FooterFocusItem::kTodos) {
+        result.handled = true;
+        result.interaction_result = MakeConsumedResult(false);
+        result.footer_item = footer_runtime::FooterFocusItem::kTodos;
+    }
+    // Back chevrons on Settings' child pages (Wi-Fi network, Time setting): up one level, the
+    // same as FN double-click. app_shell owns the parent mapping.
+    if (!result.handled && button_service::IsPrimaryButton(event.button) &&
+        event.event == button_service::ButtonEvent::kSingleClick &&
+        ((screen == display_service::ScreenId::kWifi && wifi_page_runtime::IsBackFocused()) ||
+         (screen == display_service::ScreenId::kTime && time_page_runtime::IsBackFocused()))) {
+        result.handled = true;
+        result.interaction_result = MakeConsumedResult(true);
+        result.navigate_back = true;
     }
     // The Mute footer button (dashboard only) is handled the same way. No click here: the
     // footer handler plays its cue after toggling, so muting is silent and unmuting clicks.

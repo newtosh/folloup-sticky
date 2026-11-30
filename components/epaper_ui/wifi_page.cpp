@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "epaper_ui/page_title.h"
 #include "render_utils.h"
 
 namespace epaper_ui {
@@ -269,16 +270,16 @@ void DrawWifiPage(uint8_t* framebuffer,
     const Layout layout = BuildLayout(portrait_width, portrait_height, state);
     const int title_x = kSideInset;
     const int title_y = StatusBarHeight() + kTopGap;
-    DrawTypographyText(framebuffer,
-                       raw_width,
-                       raw_height,
-                       portrait_width,
-                       portrait_height,
-                       title_x,
-                       title_y,
-                       state.title_text,
-                       kTitleRole,
-                       design::color::kBlack);
+    DrawPageTitle(framebuffer,
+                  raw_width,
+                  raw_height,
+                  portrait_width,
+                  portrait_height,
+                  title_x,
+                  title_y,
+                  state.title_text,
+                  state.show_back,
+                  state.back_selected);
 
     const NetworkListStyle network_style =
         BuildNetworkListStyle(layout.network_list.width, layout.network_list.height);

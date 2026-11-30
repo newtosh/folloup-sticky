@@ -16,9 +16,10 @@ constexpr int kColumnGap = design::spacing::k16;
 constexpr int kButtonGap = design::spacing::k8;
 constexpr int kTouchHitSlopX = design::spacing::k4;
 constexpr int kTouchHitSlopY = design::spacing::k12;
-// Visual order left -> right: Home, Settings, Time, Folder, Sticky, Wifi, Mute. The fixed left column is sized for six
-// buttons; no screen shows more than six at once (Folder is never shown with Mute).
-constexpr size_t kMaxFooterButtons = 7;
+// Visual order left -> right: Home, Todos, Time, Folder, Sticky, Settings, Wifi, Mute. The fixed left column is
+// sized for six buttons; no screen shows more than six at once (today: Home, Todos, Sticky, Settings, plus Mute
+// on Home; Time, Folder and Wifi are not shown).
+constexpr size_t kMaxFooterButtons = 8;
 
 struct VisibleFooterButton {
     GlobalFooterItemId item = GlobalFooterItemId::kNone;
@@ -48,10 +49,11 @@ std::array<const FooterButtonState*, kMaxFooterButtons> VisibleButtons(const Glo
     std::array<const FooterButtonState*, kMaxFooterButtons> buttons = {};
     std::array<VisibleFooterButton, kMaxFooterButtons> mapped = {{
         {.item = GlobalFooterItemId::kHome, .state = &state.home},
-        {.item = GlobalFooterItemId::kSettings, .state = &state.settings},
+        {.item = GlobalFooterItemId::kTodos, .state = &state.todos},
         {.item = GlobalFooterItemId::kTime, .state = &state.time},
         {.item = GlobalFooterItemId::kFolder, .state = &state.folder},
         {.item = GlobalFooterItemId::kSticky, .state = &state.sticky},
+        {.item = GlobalFooterItemId::kSettings, .state = &state.settings},
         {.item = GlobalFooterItemId::kWifi, .state = &state.wifi},
         {.item = GlobalFooterItemId::kMute, .state = &state.mute},
     }};
@@ -76,10 +78,11 @@ std::array<VisibleFooterButton, kMaxFooterButtons> VisibleFooterButtons(const Gl
     int count = 0;
     const VisibleFooterButton candidates[] = {
         {.item = GlobalFooterItemId::kHome, .state = &state.home},
-        {.item = GlobalFooterItemId::kSettings, .state = &state.settings},
+        {.item = GlobalFooterItemId::kTodos, .state = &state.todos},
         {.item = GlobalFooterItemId::kTime, .state = &state.time},
         {.item = GlobalFooterItemId::kFolder, .state = &state.folder},
         {.item = GlobalFooterItemId::kSticky, .state = &state.sticky},
+        {.item = GlobalFooterItemId::kSettings, .state = &state.settings},
         {.item = GlobalFooterItemId::kWifi, .state = &state.wifi},
         {.item = GlobalFooterItemId::kMute, .state = &state.mute},
     };
@@ -259,10 +262,11 @@ bool HitTestGlobalFooterItem(int portrait_width,
 
     constexpr GlobalFooterItemId kItems[] = {
         GlobalFooterItemId::kHome,
-        GlobalFooterItemId::kSettings,
+        GlobalFooterItemId::kTodos,
         GlobalFooterItemId::kTime,
         GlobalFooterItemId::kFolder,
         GlobalFooterItemId::kSticky,
+        GlobalFooterItemId::kSettings,
         GlobalFooterItemId::kWifi,
         GlobalFooterItemId::kMute,
         GlobalFooterItemId::kMic,

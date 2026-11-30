@@ -176,17 +176,19 @@ footer_runtime::LayoutState FooterLayoutForScreen(display_service::ScreenId scre
 {
     footer_runtime::LayoutState layout = {};
     layout.visible = true;
-    layout.show_settings = true;
-    layout.show_wifi = true;
-    layout.show_time = true;
+    // Footer order left -> right: Home, Todos, Sticky, Settings, Mute (global_footer.cpp).
+    // Time and Wi-Fi moved into Settings (Time & sleep, Wi-Fi & AP); Notes stays on the Home menu.
     // Home button is always visible, including on the home screen itself (tapping it
     // there does a full-screen refresh via HandleFooterActivate -> ShowHomeScreen(kFull)).
     layout.show_home = true;
-    // Footer order left -> right: Home, Settings, Time, Sticky, Wifi, Mute (global_footer.cpp).
+    layout.show_todos = true;
     // Sticky opens the follow-up sticky-note overlay from any page.
     layout.show_sticky = true;
-    // Mute toggle sits right of Wifi on the dashboard only (the other pages' navigation models
-    // have no Mute slot).
+    layout.show_settings = true;
+    layout.show_wifi = false;
+    layout.show_time = false;
+    // Mute toggle sits right of Settings on the dashboard only (the other pages' navigation
+    // models have no Mute slot).
     layout.show_mute = screen == display_service::ScreenId::kHome;
     layout.show_mic = true;
     return layout;
@@ -375,7 +377,7 @@ esp_err_t ShowFollowUpScreen(display_service::RefreshMode refresh_mode)
 constexpr const char* kOnboardingNvsNamespace = "app_state";
 constexpr const char* kOnboardingNvsKey = "onboarded";
 
-// True while onboarding was opened via the Settings "Manual" button (as opposed to first boot). In
+// True while onboarding was opened via Settings > About & help > "Show tutorial" (as opposed to first boot). In
 // that mode dismissal returns to Settings and does NOT touch the "onboarded" flag.
 bool s_onboarding_from_settings = false;
 
@@ -422,7 +424,7 @@ esp_err_t ShowOnboardingScreen(display_service::RefreshMode refresh_mode)
                                              "show_onboarding_screen");
 }
 
-// Open onboarding from the Settings "Manual" button, deferred out of input dispatch. Does not touch
+// Open onboarding from Settings > About & help > "Show tutorial", deferred out of input dispatch. Does not touch
 // the "onboarded" flag; dismissal returns to Settings (see HandleOnboardingDismissIfRequested).
 void ShowOnboardingFromSettingsIfRequested()
 {
@@ -445,6 +447,7 @@ void HandleOnboardingDismissIfRequested()
     }
     if (s_onboarding_from_settings) {
         s_onboarding_from_settings = false;
+        settings_page_runtime::RequestSection(SettingsSection::kAbout, SettingsAction::kShowTutorial);
         const esp_err_t err = ShowSettingsScreen(display_service::RefreshMode::kFull);
         if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
             ESP_LOGW(kTag, "Onboarding dismiss -> settings failed: %s", esp_err_to_name(err));
@@ -679,6 +682,11 @@ app_interaction::InputResult HandleFooterActivate(footer_runtime::FooterFocusIte
             result.play_feedback = true;
             result.feedback_cue = app_interaction::FeedbackCue::kClick;
             err = ShowTimeScreen(display_service::RefreshMode::kFull);
+            break;
+        case footer_runtime::FooterFocusItem::kTodos:
+            result.play_feedback = true;
+            result.feedback_cue = app_interaction::FeedbackCue::kClick;
+            err = ShowTodosScreen(display_service::RefreshMode::kFull);
             break;
         case footer_runtime::FooterFocusItem::kSticky:
             // Opens the follow-up sticky overlay (or a nudge toast). The overlay owns its own
@@ -1274,6 +1282,48 @@ void HandleWifiEvent(const wifi_service::Event& event, void*)
     (void)SyncWifiPageState(true);
 }
 
+// Up one page level from `screen`; shared by FN double-click and the on-screen back chevrons.
+// Settings sub-page -> Settings root; Wi-Fi network -> Settings > Wi-Fi & AP; Time setting ->
+// Settings > Time & sleep; Details -> the list it came from; tutorial opened from Settings ->
+// Settings > About & help; everything else (Settings root included) -> Home.
+void ShowParentScreen(display_service::ScreenId screen, const char* source)
+{
+    esp_err_t err = ESP_OK;
+    if (screen == display_service::ScreenId::kDetails) {
+        ESP_LOGI(kTag, "%s: Details -> source page", source);
+        err = ShowDetailsSourceScreen();
+    } else if (screen == display_service::ScreenId::kOnboarding && s_onboarding_from_settings) {
+        ESP_LOGI(kTag, "%s: Onboarding -> Settings > About & help", source);
+        s_onboarding_from_settings = false;
+        settings_page_runtime::RequestSection(SettingsSection::kAbout, SettingsAction::kShowTutorial);
+        err = ShowSettingsScreen(display_service::RefreshMode::kFull);
+    } else if (screen == display_service::ScreenId::kWifi) {
+        ESP_LOGI(kTag, "%s: Wi-Fi network -> Settings > Wi-Fi & AP", source);
+        settings_page_runtime::RequestSection(SettingsSection::kConnect,
+                                              SettingsAction::kOpenWifiNetwork);
+        err = ShowSettingsScreen(display_service::RefreshMode::kFull);
+    } else if (screen == display_service::ScreenId::kTime) {
+        ESP_LOGI(kTag, "%s: Time setting -> Settings > Time & sleep", source);
+        settings_page_runtime::RequestSection(SettingsSection::kTimeSleep,
+                                              SettingsAction::kOpenTimeSetting);
+        err = ShowSettingsScreen(display_service::RefreshMode::kFull);
+    } else if (screen == display_service::ScreenId::kSettings &&
+               settings_page_runtime::RequestParentSection()) {
+        ESP_LOGI(kTag, "%s: Settings sub-page -> Settings", source);
+        err = ShowSettingsScreen(display_service::RefreshMode::kFull);
+    } else {
+        if (screen == display_service::ScreenId::kOnboarding) {
+            // First-run onboarding: leaving it is the same as finishing it.
+            MarkOnboardingViewed();
+        }
+        ESP_LOGI(kTag, "%s: screen=%d -> Home", source, static_cast<int>(screen));
+        err = ShowHomeScreen(display_service::RefreshMode::kFull);
+    }
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(kTag, "%s navigation failed: %s", source, esp_err_to_name(err));
+    }
+}
+
 // FN double-click = "back one level". Skipped while recording/saving, during playback, with
 // a dialog open (select list, keyboard, confirm/storage card; those consume input before
 // this runs, checked again here), or on the lock screen (backing out would bypass the lock).
@@ -1328,8 +1378,8 @@ bool HandleFunctionDoubleClickStickyBack()
 }
 
 // Levels, innermost first: entered row/card/scroll/network list -> page top level ->
-// parent page (Details -> the list it came from; Onboarding opened from Settings -> Settings)
-// -> Home. On Home it does nothing. Repeated double-clicks therefore always reach Home.
+// parent page (ShowParentScreen) -> ... -> Home. On Home it does nothing. Repeated
+// double-clicks therefore always reach Home.
 bool HandleFunctionDoubleClickBack()
 {
     const char* skip = FunctionDoubleClickBackSkipReason(false);
@@ -1350,25 +1400,7 @@ bool HandleFunctionDoubleClickBack()
     }
 
     PlayFeedback(feedback_service::FeedbackEvent::kButtonDoubleClick);
-    esp_err_t err = ESP_OK;
-    if (screen == display_service::ScreenId::kDetails) {
-        ESP_LOGI(kTag, "FN double-click back: Details -> source page");
-        err = ShowDetailsSourceScreen();
-    } else if (screen == display_service::ScreenId::kOnboarding && s_onboarding_from_settings) {
-        ESP_LOGI(kTag, "FN double-click back: Onboarding -> Settings");
-        s_onboarding_from_settings = false;
-        err = ShowSettingsScreen(display_service::RefreshMode::kFull);
-    } else {
-        if (screen == display_service::ScreenId::kOnboarding) {
-            // First-run onboarding: leaving it is the same as finishing it.
-            MarkOnboardingViewed();
-        }
-        ESP_LOGI(kTag, "FN double-click back: screen=%d -> Home", static_cast<int>(screen));
-        err = ShowHomeScreen(display_service::RefreshMode::kFull);
-    }
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGW(kTag, "FN double-click back navigation failed: %s", esp_err_to_name(err));
-    }
+    ShowParentScreen(screen, "FN double-click back");
     return true;
 }
 
@@ -1492,6 +1524,9 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
             const app_interaction::InputResult footer_result =
                 HandleFooterActivate(page_button_result.footer_item, nullptr);
             PlayInteractionFeedback(footer_result);
+        }
+        if (page_button_result.navigate_back) {
+            ShowParentScreen(display_service::GetCurrentScreen(), "Back chevron");
         }
         HandleDetailsBackIfRequested();
         HandleOnboardingDismissIfRequested();

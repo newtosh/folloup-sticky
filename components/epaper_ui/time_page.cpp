@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "epaper_ui/page_title.h"
 #include "render_utils.h"
 
 namespace epaper_ui {
@@ -206,9 +207,9 @@ void DrawTimePage(uint8_t* framebuffer,
                   status_bar_state);
 
     const Layout layout = BuildLayout(portrait_width, portrait_height, state);
-    DrawTypographyText(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
-                       kSideInset, StatusBarHeight() + kTopGap, state.title_text, kTitleRole,
-                       design::color::kBlack);
+    DrawPageTitle(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
+                  kSideInset, StatusBarHeight() + kTopGap, state.title_text, state.show_back,
+                  state.back_selected);
 
     DrawSelectInput(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
                     layout.timezone.x, layout.timezone.y, state.timezone,

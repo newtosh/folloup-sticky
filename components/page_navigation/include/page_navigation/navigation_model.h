@@ -44,11 +44,6 @@ enum class NavigationItemRole : uint8_t {
     kFooterWifi,
     kFooterTime,
     kFooterSticky,
-    kSettingsWifiToggle,
-    kSettingsEnableApToggle,
-    kSettingsEnableOtgButton,
-    kSettingsFormatSdButton,
-    kSettingsManualOnboardingButton,
     kWifiPageNetworkList,
     kWifiPagePasswordInput,
     kWifiPagePasswordVisibilityButton,
@@ -77,6 +72,13 @@ enum class NavigationItemRole : uint8_t {
     kOnboardingPagePrev,
     kOnboardingPageNext,
     kFooterMute,
+    kFooterTodos,
+    // Settings list (root and sub-pages): the back chevron, then one item per focusable entry
+    // (item_index = the entry's index in the page's row table).
+    kSettingsBack,
+    kSettingsListItem,
+    kWifiPageBack,
+    kTimePageBack,
 };
 
 struct NavigationItemDescriptor {
@@ -95,7 +97,11 @@ struct NavigationModel {
     bool IsRoleSelected(int selected_index, NavigationItemRole role) const;
 };
 
-NavigationModel BuildSettingsPageNavigationModel();
+// Settings list page: optional back chevron (sub-pages), then the focusable entries in order
+// (entry_indexes[i] becomes item_index), then the footer.
+NavigationModel BuildSettingsPageNavigationModel(bool with_back = false,
+                                                 const int* entry_indexes = nullptr,
+                                                 int entry_count = 0);
 NavigationModel BuildWifiPageNavigationModel();
 NavigationModel BuildTimePageNavigationModel();
 NavigationModel BuildDashboardPageNavigationModel();

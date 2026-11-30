@@ -1,30 +1,94 @@
 #ifndef SETTINGS_PAGE_COORDINATOR_H_
 #define SETTINGS_PAGE_COORDINATOR_H_
 
+#include <cstdint>
+#include <string>
+
 #include "epaper_ui/settings_page.h"
+#include "gemini_service.h"
 #include "page_navigation/navigation_model.h"
 #include "page_navigation/roving_focus.h"
+#include "power_service.h"
 #include "storage_service.h"
+#include "timezone_service.h"
 #include "wifi_service.h"
+
+// Settings is one screen (ScreenId::kSettings) showing one of several sections: the root list
+// and its sub-pages. Each section is a const row table in flash; the coordinator projects the
+// current section's table plus live values into a generic list state.
+enum class SettingsSection : uint8_t {
+    kRoot = 0,
+    kConnect,
+    kGemini,
+    kTimeSleep,
+    kPower,
+    kSound,
+    kStorage,
+    kAbout,
+};
+
+enum class SettingsAction : uint8_t {
+    kNone = 0,
+    kOpenConnect,
+    kOpenGemini,
+    kOpenTimeSleep,
+    kOpenPower,
+    kOpenSound,
+    kOpenStorage,
+    kOpenAbout,
+    kOpenWifiNetwork,
+    kOpenTimeSetting,
+    kToggleWifi,
+    kToggleAccessPoint,
+    kToggleSounds,
+    kEnableOtg,
+    kFormatSd,
+    kShowTutorial,
+    kTurnOnAccessPoint,
+    kClearGeminiKey,
+    kShutDown,
+};
+
+// Live values the rows show. Gathered by the runtime outside the coordinator's lock.
+struct SettingsInputs {
+    wifi_service::UiState wifi = {};
+    storage_service::Snapshot storage = {};
+    bool has_storage_stats = false;
+    storage_service::StorageStats storage_stats = {};
+    gemini_service::SettingsSnapshot gemini = {};
+    timezone_service::Snapshot time = {};
+    std::string clock_text = {};
+    int battery_percent = -1;
+    bool battery_charging = false;
+    int last_power_off_raw = -1;
+    bool sounds_muted = false;
+    bool recording = false;
+};
 
 class SettingsPageCoordinator {
 public:
     SettingsPageCoordinator();
 
-    void Show();
+    // Opens `section` with focus on the row that runs `focus_action`, or on the first row.
+    void Show(SettingsSection section, SettingsAction focus_action = SettingsAction::kNone);
+    SettingsSection section() const { return section_; }
     bool MoveFocus(int delta);
     bool SetFocusIndex(int index);
     bool IsRoleFocused(page_navigation::NavigationItemRole role) const;
+    SettingsAction FocusedAction() const;
 
-    epaper_ui::SettingsPageState BuildState(const wifi_service::UiState& wifi_state,
-                                            const storage_service::Snapshot& storage_snapshot) const;
+    void BuildState(const SettingsInputs& inputs, epaper_ui::SettingsPageState* out) const;
 
     const page_navigation::NavigationModel& navigation_model() const { return navigation_model_; }
     const page_navigation::RovingFocus& focus() const { return focus_; }
 
-private:
-    static epaper_ui::ToggleVisualState BuildToggleState(bool enabled, bool focused);
+    // The sub-page a row opens (kRoot when it opens none), and the root row that opens a section.
+    static SettingsSection SectionOpenedBy(SettingsAction action);
+    static SettingsAction ActionOpening(SettingsSection section);
+    static const char* SectionName(SettingsSection section);
 
+private:
+    SettingsSection section_ = SettingsSection::kRoot;
     page_navigation::NavigationModel navigation_model_ =
         page_navigation::BuildSettingsPageNavigationModel();
     page_navigation::RovingFocus focus_{navigation_model_.item_count, 0};

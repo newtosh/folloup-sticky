@@ -19,6 +19,8 @@ struct ButtonResult {
     bool handled = false;
     app_interaction::InputResult interaction_result = {};
     footer_runtime::FooterFocusItem footer_item = footer_runtime::FooterFocusItem::kNone;
+    // A back chevron was activated: go up one level (app_shell, same as FN double-click).
+    bool navigate_back = false;
 };
 
 footer_runtime::ProjectionState BuildFooterProjectionForScreen(display_service::ScreenId screen);

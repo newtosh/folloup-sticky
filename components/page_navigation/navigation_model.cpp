@@ -16,17 +16,20 @@ void AddItem(NavigationModel& model,
     model.item_count = static_cast<int>(model.items.size());
 }
 
-// Footer focus order, matching the footer's visual order left -> right: Home, Settings, Time,
-// Sticky, Wifi (then Mute on the dashboard). item_index is the footer item's identity, not its
-// position (dashboard: 0 Home, 1 Settings, 2 Wifi, 3 Time, 4 Sticky, 5 Mute).
+// Footer focus order, matching the footer's visual order left -> right: Home, Todos, Sticky,
+// Settings (then Mute on the dashboard). item_index is the footer item's identity, not its
+// position (0 Home, 1 Settings, 2 Wifi, 3 Time, 4 Sticky, 5 Mute, 6 Todos). Wifi and Time
+// moved into Settings and are no longer footer items.
 void AddFooterItems(NavigationModel& model)
 {
     AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterHome, 0);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSettings, 1);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterTime, 3);
+    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterTodos, 6);
     AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSticky, 4);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterWifi, 2);
+    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSettings, 1);
 }
+
+// item_index of a page's back chevron (never collides with a row or footer identity).
+constexpr int kBackItemIndex = 100;
 
 }  // namespace
 
@@ -54,31 +57,22 @@ bool NavigationModel::IsRoleSelected(int selected_index, NavigationItemRole role
     return item != nullptr && item->role == role;
 }
 
-NavigationModel BuildSettingsPageNavigationModel()
+NavigationModel BuildSettingsPageNavigationModel(bool with_back,
+                                                 const int* entry_indexes,
+                                                 int entry_count)
 {
     NavigationModel model = {};
     model.scope = NavigationScope::kSettings;
+    model.items.reserve(static_cast<size_t>((with_back ? 1 : 0) + entry_count + 4));
 
-    AddItem(model,
-            NavigationItemSection::kSettingsPageMenu,
-            NavigationItemRole::kSettingsWifiToggle,
-            0);
-    AddItem(model,
-            NavigationItemSection::kSettingsPageMenu,
-            NavigationItemRole::kSettingsEnableApToggle,
-            1);
-    AddItem(model,
-            NavigationItemSection::kSettingsPageMenu,
-            NavigationItemRole::kSettingsEnableOtgButton,
-            2);
-    AddItem(model,
-            NavigationItemSection::kSettingsPageMenu,
-            NavigationItemRole::kSettingsFormatSdButton,
-            3);
-    AddItem(model,
-            NavigationItemSection::kSettingsPageMenu,
-            NavigationItemRole::kSettingsManualOnboardingButton,
-            4);
+    if (with_back) {
+        AddItem(model, NavigationItemSection::kSettingsPageMenu,
+                NavigationItemRole::kSettingsBack, kBackItemIndex);
+    }
+    for (int index = 0; entry_indexes != nullptr && index < entry_count; ++index) {
+        AddItem(model, NavigationItemSection::kSettingsPageMenu,
+                NavigationItemRole::kSettingsListItem, entry_indexes[index]);
+    }
     AddFooterItems(model);
     return model;
 }
@@ -87,6 +81,12 @@ NavigationModel BuildWifiPageNavigationModel()
 {
     NavigationModel model = {};
     model.scope = NavigationScope::kWifi;
+
+    // Back chevron (child of Settings > Wi-Fi & AP): first focus stop, one UP above the list.
+    AddItem(model,
+            NavigationItemSection::kWifiPageControls,
+            NavigationItemRole::kWifiPageBack,
+            kBackItemIndex);
 
     AddItem(model,
             NavigationItemSection::kWifiPageControls,
@@ -117,6 +117,10 @@ NavigationModel BuildTimePageNavigationModel()
     NavigationModel model = {};
     model.scope = NavigationScope::kTime;
 
+    // Back chevron (child of Settings > Time & sleep): first focus stop.
+    AddItem(model, NavigationItemSection::kTimePageControls, NavigationItemRole::kTimePageBack,
+            kBackItemIndex);
+
     AddItem(model, NavigationItemSection::kTimePageControls,
             NavigationItemRole::kTimePageTimezone, 0);
     AddItem(model, NavigationItemSection::kTimePageControls, NavigationItemRole::kTimePageHour, 1);
@@ -142,7 +146,7 @@ NavigationModel BuildDashboardPageNavigationModel()
                 NavigationItemRole::kDashboardMenuItem, index);
     }
     AddFooterItems(model);
-    // Mute toggle: dashboard only, last in the footer row (right of Wifi).
+    // Mute toggle: dashboard only, last in the footer row (right of Settings).
     AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterMute, 5);
     return model;
 }

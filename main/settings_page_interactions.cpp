@@ -3,61 +3,76 @@
 #include "shared_page_interactions.h"
 
 namespace settings_page_interactions {
+namespace {
+
+ActivateResult Handled(ActivateIntent intent)
+{
+    return {
+        .intent = intent,
+        .handled = true,
+        .play_activate_cue = true,
+    };
+}
+
+template <typename Callback, typename... Args>
+void Run(const Callback& callback, Args... args)
+{
+    if (callback) {
+        callback(args...);
+    }
+}
+
+}  // namespace
 
 ActivateResult HandlePrimaryActivate(const SettingsPageCoordinator& coordinator)
 {
-    const ActivateResult footer_result =
-        shared_page_interactions::HandleFooterPrimaryActivate<ActivateResult>(
-            coordinator,
-            ActivateIntent::kShowHome,
-            ActivateIntent::kForceRefresh,
-            ActivateIntent::kShowWifi,
-            ActivateIntent::kShowTime);
-    if (footer_result.handled) {
-        return footer_result;
+    using page_navigation::NavigationItemRole;
+    if (coordinator.IsRoleFocused(NavigationItemRole::kFooterHome)) {
+        return Handled(ActivateIntent::kShowHome);
+    }
+    // Footer Settings from inside a sub-page jumps to the Settings root.
+    if (coordinator.IsRoleFocused(NavigationItemRole::kFooterSettings)) {
+        return Handled(ActivateIntent::kShowSettingsRoot);
+    }
+    // The back chevron goes up exactly one level, the same as FN double-click.
+    if (coordinator.IsRoleFocused(NavigationItemRole::kSettingsBack)) {
+        return Handled(ActivateIntent::kNavigateBack);
     }
 
-    if (coordinator.IsRoleFocused(page_navigation::NavigationItemRole::kSettingsWifiToggle)) {
-        return {
-            .intent = ActivateIntent::kToggleWifi,
-            .handled = true,
-            .play_activate_cue = true,
-        };
+    const SettingsAction action = coordinator.FocusedAction();
+    const SettingsSection target = SettingsPageCoordinator::SectionOpenedBy(action);
+    if (target != SettingsSection::kRoot) {
+        ActivateResult result = Handled(ActivateIntent::kOpenSection);
+        result.section = target;
+        return result;
     }
-    if (coordinator.IsRoleFocused(
-            page_navigation::NavigationItemRole::kSettingsEnableApToggle)) {
-        return {
-            .intent = ActivateIntent::kToggleAccessPoint,
-            .handled = true,
-            .play_activate_cue = true,
-        };
+    switch (action) {
+        case SettingsAction::kOpenWifiNetwork:
+            return Handled(ActivateIntent::kShowWifi);
+        case SettingsAction::kOpenTimeSetting:
+            return Handled(ActivateIntent::kShowTime);
+        case SettingsAction::kToggleWifi:
+            return Handled(ActivateIntent::kToggleWifi);
+        case SettingsAction::kToggleAccessPoint:
+            return Handled(ActivateIntent::kToggleAccessPoint);
+        case SettingsAction::kToggleSounds:
+            return Handled(ActivateIntent::kToggleSounds);
+        case SettingsAction::kEnableOtg:
+            return Handled(ActivateIntent::kEnableOtg);
+        case SettingsAction::kFormatSd:
+            return Handled(ActivateIntent::kShowFormatSdModal);
+        case SettingsAction::kShowTutorial:
+            return Handled(ActivateIntent::kShowOnboarding);
+        case SettingsAction::kTurnOnAccessPoint:
+            return Handled(ActivateIntent::kTurnOnAccessPoint);
+        case SettingsAction::kClearGeminiKey:
+            return Handled(ActivateIntent::kClearGeminiKey);
+        case SettingsAction::kShutDown:
+            return Handled(ActivateIntent::kShutDown);
+        default:
+            // Sticky / Todos footer buttons are handled centrally (page_input_runtime).
+            return {};
     }
-    if (coordinator.IsRoleFocused(
-            page_navigation::NavigationItemRole::kSettingsEnableOtgButton)) {
-        return {
-            .intent = ActivateIntent::kEnableOtg,
-            .handled = true,
-            .play_activate_cue = true,
-        };
-    }
-    if (coordinator.IsRoleFocused(
-            page_navigation::NavigationItemRole::kSettingsFormatSdButton)) {
-        return {
-            .intent = ActivateIntent::kShowFormatSdModal,
-            .handled = true,
-            .play_activate_cue = true,
-        };
-    }
-    if (coordinator.IsRoleFocused(
-            page_navigation::NavigationItemRole::kSettingsManualOnboardingButton)) {
-        return {
-            .intent = ActivateIntent::kShowOnboarding,
-            .handled = true,
-            .play_activate_cue = true,
-        };
-    }
-
-    return {};
 }
 
 void ApplyPrimaryActivateResult(const ActivateResult& result,
@@ -69,49 +84,49 @@ void ApplyPrimaryActivateResult(const ActivateResult& result,
 
     switch (result.intent) {
         case ActivateIntent::kShowHome:
-            if (callbacks.show_home) {
-                callbacks.show_home();
-            }
+            Run(callbacks.show_home);
+            return;
+        case ActivateIntent::kShowSettingsRoot:
+            Run(callbacks.show_settings_root);
+            return;
+        case ActivateIntent::kNavigateBack:
+            Run(callbacks.navigate_back);
+            return;
+        case ActivateIntent::kOpenSection:
+            Run(callbacks.open_section, result.section);
             return;
         case ActivateIntent::kShowWifi:
-            if (callbacks.show_wifi) {
-                callbacks.show_wifi();
-            }
+            Run(callbacks.show_wifi);
             return;
         case ActivateIntent::kShowTime:
-            if (callbacks.show_time) {
-                callbacks.show_time();
-            }
-            return;
-        case ActivateIntent::kForceRefresh:
-            if (callbacks.force_refresh) {
-                callbacks.force_refresh();
-            }
+            Run(callbacks.show_time);
             return;
         case ActivateIntent::kToggleWifi:
-            if (callbacks.toggle_wifi) {
-                callbacks.toggle_wifi();
-            }
+            Run(callbacks.toggle_wifi);
             return;
         case ActivateIntent::kToggleAccessPoint:
-            if (callbacks.toggle_access_point) {
-                callbacks.toggle_access_point();
-            }
+            Run(callbacks.toggle_access_point);
+            return;
+        case ActivateIntent::kToggleSounds:
+            Run(callbacks.toggle_sounds);
             return;
         case ActivateIntent::kEnableOtg:
-            if (callbacks.enable_otg) {
-                callbacks.enable_otg();
-            }
+            Run(callbacks.enable_otg);
             return;
         case ActivateIntent::kShowFormatSdModal:
-            if (callbacks.show_format_sd_modal) {
-                callbacks.show_format_sd_modal();
-            }
+            Run(callbacks.show_format_sd_modal);
             return;
         case ActivateIntent::kShowOnboarding:
-            if (callbacks.show_onboarding) {
-                callbacks.show_onboarding();
-            }
+            Run(callbacks.show_onboarding);
+            return;
+        case ActivateIntent::kTurnOnAccessPoint:
+            Run(callbacks.turn_on_access_point);
+            return;
+        case ActivateIntent::kClearGeminiKey:
+            Run(callbacks.clear_gemini_key);
+            return;
+        case ActivateIntent::kShutDown:
+            Run(callbacks.shut_down);
             return;
         case ActivateIntent::kNone:
         default:

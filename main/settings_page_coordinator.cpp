@@ -1,48 +1,423 @@
 #include "settings_page_coordinator.h"
 
+#include <algorithm>
 #include <cstdio>
-#include <string>
+#include <cstring>
+#include <iterator>
+#include <string_view>
+
+#include "esp_app_desc.h"
 
 namespace {
 
-std::string FormatStorageBytes(uint64_t bytes)
+using epaper_ui::SettingsEntryKind;
+using page_navigation::NavigationItemRole;
+
+// What a row shows on its right side, filled from SettingsInputs at render time.
+enum class Value : uint8_t {
+    kNone = 0,
+    kFixed,  // the table's fixed_value text
+    kWifiSummary,
+    kWifiNetwork,
+    kIpAddress,
+    kGeminiSummary,
+    kGeminiDetail,
+    kClock,
+    kTimezoneCity,
+    kTimeSource,
+    kBatterySummary,
+    kBatteryLevel,
+    kLastPowerOff,
+    kSoundOnOff,
+    kMicrophone,
+    kStorageFree,
+    kFirmware,
+};
+
+struct EntryDef {
+    SettingsEntryKind kind = SettingsEntryKind::kNote;
+    const char* label = "";
+    SettingsAction action = SettingsAction::kNone;
+    Value value = Value::kNone;
+    const char* fixed_value = nullptr;
+    bool disabled = false;
+};
+
+struct SectionDef {
+    SettingsSection section;
+    const char* title;
+    const EntryDef* entries;
+    int count;
+};
+
+constexpr SettingsEntryKind kHeader = SettingsEntryKind::kHeader;
+constexpr SettingsEntryKind kRow = SettingsEntryKind::kRow;
+constexpr SettingsEntryKind kToggle = SettingsEntryKind::kToggle;
+constexpr SettingsEntryKind kButton = SettingsEntryKind::kButton;
+constexpr SettingsEntryKind kNote = SettingsEntryKind::kNote;
+constexpr SettingsEntryKind kSdStatus = SettingsEntryKind::kSdStatus;
+
+// Row tables: const, in flash. Layout follows settings-ia/DESIGN.md section 2 (final per section 5).
+constexpr EntryDef kRootEntries[] = {
+    {kHeader, "Connect"},
+    {kRow, "Wi-Fi & AP", SettingsAction::kOpenConnect, Value::kWifiSummary},
+    {kRow, "Gemini key", SettingsAction::kOpenGemini, Value::kGeminiSummary},
+    {kHeader, "Device"},
+    {kRow, "Time & sleep", SettingsAction::kOpenTimeSleep, Value::kClock},
+    {kRow, "Power & battery", SettingsAction::kOpenPower, Value::kBatterySummary},
+    {kRow, "Sound", SettingsAction::kOpenSound, Value::kSoundOnOff},
+    {kHeader, "System"},
+    {kRow, "Storage", SettingsAction::kOpenStorage, Value::kStorageFree},
+    {kRow, "About & help", SettingsAction::kOpenAbout, Value::kFirmware},
+};
+
+constexpr EntryDef kConnectEntries[] = {
+    {kHeader, "Wi-Fi"},
+    {kToggle, "Wi-Fi", SettingsAction::kToggleWifi},
+    {kRow, "Network", SettingsAction::kOpenWifiNetwork, Value::kWifiNetwork},
+    {kHeader, "Setup access point"},
+    {kToggle, "Access point", SettingsAction::kToggleAccessPoint},
+    {kNote, "192.168.71.1 - turns off after 10 min idle"},
+    {kHeader, "Status"},
+    {kRow, "IP address", SettingsAction::kNone, Value::kIpAddress},
+};
+
+constexpr EntryDef kGeminiEntries[] = {
+    {kHeader, "API key"},
+    {kRow, "Status", SettingsAction::kNone, Value::kGeminiDetail},
+    {kNote, "Change it from the setup portal:"},
+    {kNote, "turn on the access point, join it with"},
+    {kNote, "your phone, open 192.168.71.1."},
+};
+
+constexpr EntryDef kTimeSleepEntries[] = {
+    {kHeader, "Clock"},
+    {kRow, "Set clock", SettingsAction::kOpenTimeSetting, Value::kTimezoneCity},
+    {kRow, "Time source", SettingsAction::kNone, Value::kTimeSource},
+};
+
+constexpr EntryDef kPowerEntries[] = {
+    {kHeader, "Battery"},
+    {kRow, "Level", SettingsAction::kNone, Value::kBatteryLevel},
+    {kRow, "Last power-off", SettingsAction::kNone, Value::kLastPowerOff},
+    {kHeader, "Power"},
+    {kRow, "AP auto-off", SettingsAction::kNone, Value::kFixed, "10 min"},
+    {kRow, "Dialogs close after", SettingsAction::kNone, Value::kFixed, "30 s"},
+    {kNote, "Power key: tap lock, 1 s menu, 6 s off"},
+};
+
+constexpr EntryDef kSoundEntries[] = {
+    {kHeader, "Feedback"},
+    {kToggle, "Button sounds", SettingsAction::kToggleSounds},
+    {kNote, "Same switch as the Mute button on Home."},
+    {kHeader, "Recording"},
+    {kRow, "Microphone", SettingsAction::kNone, Value::kMicrophone},
+};
+
+constexpr EntryDef kStorageEntries[] = {
+    {kHeader, "SD card"},
+    {kSdStatus, ""},
+    {kButton, "Enable OTG (USB drive)", SettingsAction::kEnableOtg},
+    {kButton, "Format SD", SettingsAction::kFormatSd},
+};
+
+constexpr EntryDef kAboutEntries[] = {
+    {kHeader, "Device"},
+    {kRow, "Firmware", SettingsAction::kNone, Value::kFirmware},
+    {kRow, "Board", SettingsAction::kNone, Value::kFixed, "ESP32-S3 3.97\""},
+    {kHeader, "Help"},
+    {kRow, "Show tutorial", SettingsAction::kShowTutorial},
+    {kRow, "Logs", SettingsAction::kNone, Value::kFixed, "/api/logs (AP on)"},
+};
+
+constexpr SectionDef kSections[] = {
+    {SettingsSection::kRoot, "Settings", kRootEntries, static_cast<int>(std::size(kRootEntries))},
+    {SettingsSection::kConnect, "Wi-Fi & AP", kConnectEntries,
+     static_cast<int>(std::size(kConnectEntries))},
+    {SettingsSection::kGemini, "Gemini key", kGeminiEntries,
+     static_cast<int>(std::size(kGeminiEntries))},
+    {SettingsSection::kTimeSleep, "Time & sleep", kTimeSleepEntries,
+     static_cast<int>(std::size(kTimeSleepEntries))},
+    {SettingsSection::kPower, "Power & battery", kPowerEntries,
+     static_cast<int>(std::size(kPowerEntries))},
+    {SettingsSection::kSound, "Sound", kSoundEntries, static_cast<int>(std::size(kSoundEntries))},
+    {SettingsSection::kStorage, "Storage", kStorageEntries,
+     static_cast<int>(std::size(kStorageEntries))},
+    {SettingsSection::kAbout, "About & help", kAboutEntries,
+     static_cast<int>(std::size(kAboutEntries))},
+};
+
+static_assert(std::size(kRootEntries) <= epaper_ui::kSettingsMaxEntries);
+static_assert(std::size(kConnectEntries) <= epaper_ui::kSettingsMaxEntries);
+static_assert(std::size(kGeminiEntries) <= epaper_ui::kSettingsMaxEntries);
+static_assert(std::size(kTimeSleepEntries) <= epaper_ui::kSettingsMaxEntries);
+static_assert(std::size(kPowerEntries) <= epaper_ui::kSettingsMaxEntries);
+static_assert(std::size(kSoundEntries) <= epaper_ui::kSettingsMaxEntries);
+static_assert(std::size(kStorageEntries) <= epaper_ui::kSettingsMaxEntries);
+static_assert(std::size(kAboutEntries) <= epaper_ui::kSettingsMaxEntries);
+
+const SectionDef& SectionFor(SettingsSection section)
+{
+    for (const SectionDef& def : kSections) {
+        if (def.section == section) {
+            return def;
+        }
+    }
+    return kSections[0];
+}
+
+bool IsFocusable(const EntryDef& entry)
+{
+    if (entry.disabled || entry.action == SettingsAction::kNone) {
+        return false;
+    }
+    return entry.kind == kRow || entry.kind == kToggle || entry.kind == kButton;
+}
+
+bool OpensPage(SettingsAction action)
+{
+    return SettingsPageCoordinator::SectionOpenedBy(action) != SettingsSection::kRoot ||
+           action == SettingsAction::kOpenWifiNetwork ||
+           action == SettingsAction::kOpenTimeSetting || action == SettingsAction::kShowTutorial;
+}
+
+page_navigation::NavigationModel BuildModel(SettingsSection section)
+{
+    const SectionDef& def = SectionFor(section);
+    int indexes[epaper_ui::kSettingsMaxEntries] = {};
+    int count = 0;
+    for (int index = 0; index < def.count; ++index) {
+        if (IsFocusable(def.entries[index])) {
+            indexes[count++] = index;
+        }
+    }
+    return page_navigation::BuildSettingsPageNavigationModel(section != SettingsSection::kRoot,
+                                                             indexes, count);
+}
+
+void Copy(char* out, std::string_view text)
+{
+    const size_t length = std::min(text.size(), static_cast<size_t>(epaper_ui::kSettingsValueMaxLength - 1));
+    std::memcpy(out, text.data(), length);
+    out[length] = '\0';
+}
+
+void FormatStorageBytes(uint64_t bytes, char* out)
 {
     constexpr uint64_t kKilobyte = 1024ULL;
     constexpr uint64_t kMegabyte = 1024ULL * kKilobyte;
     constexpr uint64_t kGigabyte = 1024ULL * kMegabyte;
-
-    char buffer[32] = {};
+    constexpr size_t kSize = epaper_ui::kSettingsValueMaxLength;
     if (bytes >= kGigabyte) {
-        std::snprintf(buffer,
-                      sizeof(buffer),
-                      "%.1f GB free",
-                      static_cast<double>(bytes) / static_cast<double>(kGigabyte));
+        std::snprintf(out, kSize, "%.1f GB free", static_cast<double>(bytes) / kGigabyte);
     } else if (bytes >= kMegabyte) {
-        std::snprintf(buffer,
-                      sizeof(buffer),
-                      "%.1f MB free",
-                      static_cast<double>(bytes) / static_cast<double>(kMegabyte));
+        std::snprintf(out, kSize, "%.1f MB free", static_cast<double>(bytes) / kMegabyte);
     } else if (bytes >= kKilobyte) {
-        std::snprintf(buffer,
-                      sizeof(buffer),
-                      "%.1f KB free",
-                      static_cast<double>(bytes) / static_cast<double>(kKilobyte));
+        std::snprintf(out, kSize, "%.1f KB free", static_cast<double>(bytes) / kKilobyte);
     } else {
-        std::snprintf(buffer,
-                      sizeof(buffer),
-                      "%llu B free",
-                      static_cast<unsigned long long>(bytes));
+        std::snprintf(out, kSize, "%llu B free", static_cast<unsigned long long>(bytes));
     }
-    return std::string(buffer);
+}
+
+// "America/New_York" -> "New York"; prefers the saved location label when there is one.
+void FormatTimezoneCity(const timezone_service::Snapshot& time, char* out)
+{
+    std::string_view name = time.settings.location;
+    if (name.empty()) {
+        name = time.settings.timezone_name;
+    }
+    if (name.empty()) {
+        Copy(out, "Not set");
+        return;
+    }
+    const size_t slash = name.rfind('/');
+    if (slash != std::string_view::npos && slash + 1 < name.size()) {
+        name.remove_prefix(slash + 1);
+    }
+    Copy(out, name);
+    for (char* cursor = out; *cursor != '\0'; ++cursor) {
+        if (*cursor == '_') {
+            *cursor = ' ';
+        }
+    }
+}
+
+const char* TimeSourceText(timezone_service::TimeSource source)
+{
+    switch (source) {
+        case timezone_service::TimeSource::kNtp:
+            return "Network";
+        case timezone_service::TimeSource::kManual:
+            return "Manual";
+        case timezone_service::TimeSource::kRtc:
+            return "Clock chip";
+        case timezone_service::TimeSource::kUnknown:
+        default:
+            return "Not set";
+    }
+}
+
+// PMIC REG21 (last power-off source, read at boot), lowest set bit, short form.
+const char* LastPowerOffText(int raw)
+{
+    if (raw < 0) {
+        return "Unknown";
+    }
+    if (raw == 0) {
+        return "None recorded";
+    }
+    if ((raw & 0x01) != 0) {
+        return "Power key hold";
+    }
+    if ((raw & 0x02) != 0) {
+        return "Shut down";
+    }
+    if ((raw & 0x04) != 0) {
+        return "EN pin";
+    }
+    if ((raw & 0x08) != 0) {
+        return "Battery empty";
+    }
+    return "PMIC fault";
+}
+
+void FormatValue(const EntryDef& entry, const SettingsInputs& in, char* out)
+{
+    out[0] = '\0';
+    switch (entry.value) {
+        case Value::kNone:
+            return;
+        case Value::kFixed:
+            Copy(out, entry.fixed_value != nullptr ? entry.fixed_value : "");
+            return;
+        case Value::kWifiSummary:
+            if (!in.wifi.wifi_enabled) {
+                Copy(out, "Off");
+            } else if (in.wifi.connected && !in.wifi.ssid.empty()) {
+                Copy(out, in.wifi.ssid);
+            } else if (in.wifi.access_point_mode) {
+                Copy(out, "AP on");
+            } else {
+                Copy(out, "Not connected");
+            }
+            return;
+        case Value::kWifiNetwork:
+            if (in.wifi.connected && !in.wifi.ssid.empty()) {
+                Copy(out, in.wifi.ssid);
+            } else {
+                Copy(out, in.wifi.wifi_enabled ? "Not connected" : "Wi-Fi off");
+            }
+            return;
+        case Value::kIpAddress:
+            Copy(out, in.wifi.connected && !in.wifi.ip_address.empty() ? std::string_view(in.wifi.ip_address)
+                                                                        : std::string_view("-"));
+            return;
+        case Value::kGeminiSummary:
+            Copy(out, in.gemini.configured ? "Set" : "Not set");
+            return;
+        case Value::kGeminiDetail:
+            if (in.gemini.has_stored_api_key) {
+                std::snprintf(out, epaper_ui::kSettingsValueMaxLength, "Set (...%.4s)",
+                              in.gemini.api_key_last4.c_str());
+            } else if (in.gemini.has_sdkconfig_api_key) {
+                Copy(out, "Built in");
+            } else {
+                Copy(out, "Not set");
+            }
+            return;
+        case Value::kClock:
+            Copy(out, in.clock_text.empty() ? std::string_view("--:--") : std::string_view(in.clock_text));
+            return;
+        case Value::kTimezoneCity:
+            FormatTimezoneCity(in.time, out);
+            return;
+        case Value::kTimeSource:
+            Copy(out, in.time.runtime.time_valid ? TimeSourceText(in.time.runtime.time_source)
+                                                 : "Not set");
+            return;
+        case Value::kBatterySummary:
+            if (in.battery_percent >= 0) {
+                std::snprintf(out, epaper_ui::kSettingsValueMaxLength, "%d%%", in.battery_percent);
+            } else {
+                Copy(out, "-");
+            }
+            return;
+        case Value::kBatteryLevel:
+            if (in.battery_percent >= 0) {
+                std::snprintf(out, epaper_ui::kSettingsValueMaxLength, "%d%%%s", in.battery_percent,
+                              in.battery_charging ? "  charging" : "");
+            } else {
+                Copy(out, "Unknown");
+            }
+            return;
+        case Value::kLastPowerOff:
+            Copy(out, LastPowerOffText(in.last_power_off_raw));
+            return;
+        case Value::kSoundOnOff:
+            Copy(out, in.sounds_muted ? "Off" : "On");
+            return;
+        case Value::kMicrophone:
+            Copy(out, in.recording ? "Recording" : "Ready");
+            return;
+        case Value::kStorageFree:
+            if (in.storage.inserted && in.storage.mounted && in.has_storage_stats) {
+                FormatStorageBytes(in.storage_stats.free_bytes, out);
+            } else if (in.storage.mode == storage_service::Mode::kUsbMounted) {
+                Copy(out, "USB drive");
+            } else {
+                Copy(out, in.storage.inserted ? "Not ready" : "No SD card");
+            }
+            return;
+        case Value::kFirmware: {
+            const esp_app_desc_t* app = esp_app_get_description();
+            Copy(out, app != nullptr ? app->version : "unknown");
+            return;
+        }
+    }
+}
+
+std::string_view OtgLabel(storage_service::Mode mode)
+{
+    switch (mode) {
+        case storage_service::Mode::kUsbMounted:
+            return "Disable OTG (USB drive)";
+        case storage_service::Mode::kEnteringUsbMode:
+            return "Enabling OTG";
+        case storage_service::Mode::kExitingUsbMode:
+            return "Disabling OTG";
+        default:
+            return "Enable OTG (USB drive)";
+    }
 }
 
 }  // namespace
 
 SettingsPageCoordinator::SettingsPageCoordinator() = default;
 
-void SettingsPageCoordinator::Show()
+void SettingsPageCoordinator::Show(SettingsSection section, SettingsAction focus_action)
 {
-    focus_.Configure(navigation_model_.item_count, 0);
+    section_ = section;
+    navigation_model_ = BuildModel(section);
+
+    // A new page opens on its first row (one UP reaches the back chevron); returning to a parent
+    // lands on the row that opened the child.
+    int focus_index = -1;
+    const SectionDef& def = SectionFor(section);
+    for (int index = 0; index < navigation_model_.item_count; ++index) {
+        const page_navigation::NavigationItemDescriptor* item = navigation_model_.ItemAt(index);
+        if (item == nullptr || item->role != NavigationItemRole::kSettingsListItem) {
+            continue;
+        }
+        if (focus_index < 0) {
+            focus_index = index;
+        }
+        if (focus_action != SettingsAction::kNone && item->item_index >= 0 &&
+            item->item_index < def.count && def.entries[item->item_index].action == focus_action) {
+            focus_index = index;
+            break;
+        }
+    }
+    focus_.Configure(navigation_model_.item_count, focus_index >= 0 ? focus_index : 0);
 }
 
 bool SettingsPageCoordinator::MoveFocus(int delta)
@@ -55,86 +430,133 @@ bool SettingsPageCoordinator::SetFocusIndex(int index)
     return focus_.SetIndex(index);
 }
 
-bool SettingsPageCoordinator::IsRoleFocused(page_navigation::NavigationItemRole role) const
+bool SettingsPageCoordinator::IsRoleFocused(NavigationItemRole role) const
 {
     return navigation_model_.IsRoleSelected(focus_.index(), role);
 }
 
-epaper_ui::SettingsPageState SettingsPageCoordinator::BuildState(
-    const wifi_service::UiState& wifi_state,
-    const storage_service::Snapshot& storage_snapshot) const
+SettingsAction SettingsPageCoordinator::FocusedAction() const
 {
-    storage_service::StorageStats storage_stats = {};
-    const bool allow_live_storage_stats =
-        !storage_service::IsWriteBusy() &&
-        storage_snapshot.mode != storage_service::Mode::kFormatting;
-    const bool has_storage_stats =
-        allow_live_storage_stats && storage_service::GetStorageStats(&storage_stats);
-
-    epaper_ui::SettingsPageState state = {};
-    state.navigation_focus_index = focus_.index();
-    state.title_text = "Settings";
-    state.wifi_toggle = {
-        .label_text = "WiFi",
-        .toggle_state = BuildToggleState(
-            wifi_state.wifi_enabled,
-            IsRoleFocused(page_navigation::NavigationItemRole::kSettingsWifiToggle)),
-    };
-    state.access_point_toggle = {
-        .label_text = "Access Point",
-        .toggle_state = BuildToggleState(
-            wifi_state.access_point_mode,
-            IsRoleFocused(page_navigation::NavigationItemRole::kSettingsEnableApToggle)),
-    };
-
-    state.storage_status.has_sd_card =
-        storage_snapshot.inserted && storage_snapshot.mounted && has_storage_stats;
-    if (state.storage_status.has_sd_card) {
-        state.storage_status.free_space_text = FormatStorageBytes(storage_stats.free_bytes);
-        state.storage_status.used_percent = storage_stats.used_percent;
+    const page_navigation::NavigationItemDescriptor* item = navigation_model_.ItemAt(focus_.index());
+    if (item == nullptr || item->role != NavigationItemRole::kSettingsListItem) {
+        return SettingsAction::kNone;
     }
-
-    // Label tracks the mode so the button reads correctly if the page is revisited while
-    // OTG is active or mid-transition.
-    std::string_view otg_label = "Enable OTG";
-    if (storage_snapshot.mode == storage_service::Mode::kUsbMounted) {
-        otg_label = "Disable OTG";
-    } else if (storage_snapshot.mode == storage_service::Mode::kEnteringUsbMode) {
-        otg_label = "Enabling OTG";
-    } else if (storage_snapshot.mode == storage_service::Mode::kExitingUsbMode) {
-        otg_label = "Disabling OTG";
+    const SectionDef& def = SectionFor(section_);
+    if (item->item_index < 0 || item->item_index >= def.count) {
+        return SettingsAction::kNone;
     }
-    state.enable_otg_button = {
-        .label_text = otg_label,
-        .selected =
-            IsRoleFocused(page_navigation::NavigationItemRole::kSettingsEnableOtgButton),
-    };
-
-    std::string_view format_label = "Format SD";
-    if (storage_snapshot.mode == storage_service::Mode::kFormatting ||
-        (storage_snapshot.operation == storage_service::Operation::kFormatSd &&
-         storage_snapshot.phase == storage_service::OperationPhase::kStarted)) {
-        format_label = "Formatting SD";
-    }
-    state.format_sd_button = {
-        .label_text = format_label,
-        .selected =
-            IsRoleFocused(page_navigation::NavigationItemRole::kSettingsFormatSdButton),
-    };
-    state.manual_onboarding_button = {
-        .label_text = "Manual",
-        .selected = IsRoleFocused(
-            page_navigation::NavigationItemRole::kSettingsManualOnboardingButton),
-    };
-    return state;
+    return def.entries[item->item_index].action;
 }
 
-epaper_ui::ToggleVisualState SettingsPageCoordinator::BuildToggleState(bool enabled, bool focused)
+void SettingsPageCoordinator::BuildState(const SettingsInputs& inputs,
+                                         epaper_ui::SettingsPageState* out) const
 {
-    if (focused) {
-        return enabled ? epaper_ui::ToggleVisualState::kFocusOn
-                       : epaper_ui::ToggleVisualState::kFocusOff;
+    if (out == nullptr) {
+        return;
     }
-    return enabled ? epaper_ui::ToggleVisualState::kOn
-                   : epaper_ui::ToggleVisualState::kOff;
+    const SectionDef& def = SectionFor(section_);
+    const page_navigation::NavigationItemDescriptor* focused = navigation_model_.ItemAt(focus_.index());
+    const int focused_entry = focused != nullptr && focused->role == NavigationItemRole::kSettingsListItem
+                                  ? focused->item_index
+                                  : -1;
+
+    out->navigation_focus_index = focus_.index();
+    out->title_text = def.title;
+    out->show_back = section_ != SettingsSection::kRoot;
+    out->back_selected = IsRoleFocused(NavigationItemRole::kSettingsBack);
+    out->entry_count = std::min(def.count, epaper_ui::kSettingsMaxEntries);
+    for (int index = 0; index < out->entry_count; ++index) {
+        const EntryDef& entry = def.entries[index];
+        epaper_ui::SettingsEntryState& state = out->entries[static_cast<size_t>(index)];
+        state = {};
+        state.kind = entry.kind;
+        state.label = entry.label;
+        state.selected = index == focused_entry;
+        state.disabled = entry.disabled;
+        state.chevron = entry.kind == kRow && OpensPage(entry.action);
+        FormatValue(entry, inputs, state.value);
+        switch (entry.action) {
+            case SettingsAction::kToggleWifi:
+                state.toggle_on = inputs.wifi.wifi_enabled;
+                break;
+            case SettingsAction::kToggleAccessPoint:
+                state.toggle_on = inputs.wifi.access_point_mode;
+                break;
+            case SettingsAction::kToggleSounds:
+                state.toggle_on = !inputs.sounds_muted;
+                break;
+            case SettingsAction::kEnableOtg:
+                state.label = OtgLabel(inputs.storage.mode);
+                break;
+            case SettingsAction::kFormatSd:
+                if (inputs.storage.mode == storage_service::Mode::kFormatting ||
+                    (inputs.storage.operation == storage_service::Operation::kFormatSd &&
+                     inputs.storage.phase == storage_service::OperationPhase::kStarted)) {
+                    state.label = "Formatting SD";
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    out->storage_status = {};
+    out->storage_status.has_sd_card =
+        inputs.storage.inserted && inputs.storage.mounted && inputs.has_storage_stats;
+    if (out->storage_status.has_sd_card) {
+        char free_text[epaper_ui::kSettingsValueMaxLength] = {};
+        FormatStorageBytes(inputs.storage_stats.free_bytes, free_text);
+        out->storage_status.free_space_text = free_text;
+        out->storage_status.used_percent = inputs.storage_stats.used_percent;
+    }
+}
+
+SettingsSection SettingsPageCoordinator::SectionOpenedBy(SettingsAction action)
+{
+    switch (action) {
+        case SettingsAction::kOpenConnect:
+            return SettingsSection::kConnect;
+        case SettingsAction::kOpenGemini:
+            return SettingsSection::kGemini;
+        case SettingsAction::kOpenTimeSleep:
+            return SettingsSection::kTimeSleep;
+        case SettingsAction::kOpenPower:
+            return SettingsSection::kPower;
+        case SettingsAction::kOpenSound:
+            return SettingsSection::kSound;
+        case SettingsAction::kOpenStorage:
+            return SettingsSection::kStorage;
+        case SettingsAction::kOpenAbout:
+            return SettingsSection::kAbout;
+        default:
+            return SettingsSection::kRoot;
+    }
+}
+
+SettingsAction SettingsPageCoordinator::ActionOpening(SettingsSection section)
+{
+    switch (section) {
+        case SettingsSection::kConnect:
+            return SettingsAction::kOpenConnect;
+        case SettingsSection::kGemini:
+            return SettingsAction::kOpenGemini;
+        case SettingsSection::kTimeSleep:
+            return SettingsAction::kOpenTimeSleep;
+        case SettingsSection::kPower:
+            return SettingsAction::kOpenPower;
+        case SettingsSection::kSound:
+            return SettingsAction::kOpenSound;
+        case SettingsSection::kStorage:
+            return SettingsAction::kOpenStorage;
+        case SettingsSection::kAbout:
+            return SettingsAction::kOpenAbout;
+        case SettingsSection::kRoot:
+        default:
+            return SettingsAction::kNone;
+    }
+}
+
+const char* SettingsPageCoordinator::SectionName(SettingsSection section)
+{
+    return SectionFor(section).title;
 }

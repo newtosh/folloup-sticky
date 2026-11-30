@@ -250,7 +250,9 @@ epaper_ui::WifiPageState WifiPageCoordinator::BuildState() const
 {
     epaper_ui::WifiPageState state = {};
     state.navigation_focus_index = focus_.index();
-    state.title_text = "WiFi Setup";
+    state.title_text = "Wi-Fi network";
+    state.show_back = true;
+    state.back_selected = IsRoleFocused(page_navigation::NavigationItemRole::kWifiPageBack);
     state.network_list = {
         .status = network_status_,
         .focused =

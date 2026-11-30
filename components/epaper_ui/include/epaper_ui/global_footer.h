@@ -19,6 +19,7 @@ enum class GlobalFooterItemId : uint8_t {
     kMic,
     kSticky,
     kMute,
+    kTodos,
 };
 
 struct FooterButtonState {
@@ -38,6 +39,7 @@ struct FooterMicState {
 struct GlobalFooterState {
     bool visible = false;
     FooterButtonState home = {};
+    FooterButtonState todos = {};
     FooterButtonState settings = {};
     FooterButtonState wifi = {};
     FooterButtonState time = {};
