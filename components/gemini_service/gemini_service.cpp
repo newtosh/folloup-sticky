@@ -25,6 +25,7 @@
 #include "esp_timer.h"
 #include "followup_task_config.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "nvs.h"
 #include "recording_service.h"
@@ -672,7 +673,7 @@ void AuthenticationTask(void* arg)
             .error_code = "task_context_missing",
             .error_message = "Gemini authentication task context missing",
         });
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
         return;
     }
 
@@ -680,7 +681,7 @@ void AuthenticationTask(void* arg)
     Notify();
     const AuthResult result = Authenticate(context->api_key, context->model_name);
     CompleteAuthentication(context->generation, result);
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 void ArmAuthDelay(int64_t delay_us, const char* why);
@@ -1856,14 +1857,25 @@ bool BeginAuthentication()
         task_alloc_failed = true;
     } else {
         TaskHandle_t task_handle = nullptr;
-        const BaseType_t created = xTaskCreatePinnedToCore(
+        // ESP-IDF stack depths are bytes for both create APIs. The stack is
+        // PSRAM so it does not need the internal hole the TLS record buffer owns.
+        constexpr uint32_t kAuthTaskStackBytes = kAuthTaskStackWords;
+        const unsigned internal_free = static_cast<unsigned>(
+            heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        const unsigned largest = static_cast<unsigned>(
+            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        ESP_LOGI(kTag,
+                 "Creating gemini_auth stack %u bytes caps=SPIRAM|8BIT internal_free=%u largest=%u",
+                 static_cast<unsigned>(kAuthTaskStackBytes), internal_free, largest);
+        const BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
             AuthenticationTask,
             "gemini_auth",
-            kAuthTaskStackWords,
+            kAuthTaskStackBytes,
             context.get(),
             followup_task_config::kPriorityGemini,
             &task_handle,
-            followup_task_config::kSystemCore);
+            followup_task_config::kSystemCore,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (created != pdPASS || task_handle == nullptr) {
             task_start_failed = true;
         } else {

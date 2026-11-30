@@ -14,7 +14,9 @@
 
 #include "cJSON.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "followup_task_config.h"
@@ -978,9 +980,20 @@ esp_err_t Init()
                 ESP_LOGE(kTag, "Failed to create summary queue");
                 return ESP_ERR_NO_MEM;
             }
-            if (xTaskCreatePinnedToCore(WorkerTask, "summary_service", kWorkerTaskStackWords, nullptr,
-                                        followup_task_config::kPriorityGemini, nullptr,
-                                        followup_task_config::kSystemCore) != pdPASS) {
+            // ESP-IDF stack depths are bytes. Same 8192 the internal create used.
+            constexpr uint32_t kWorkerTaskStackBytes = kWorkerTaskStackWords;
+            const unsigned internal_free = static_cast<unsigned>(
+                heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+            const unsigned largest = static_cast<unsigned>(
+                heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+            ESP_LOGI(kTag,
+                     "Creating summary_service stack %u bytes caps=SPIRAM|8BIT internal_free=%u largest=%u",
+                     static_cast<unsigned>(kWorkerTaskStackBytes), internal_free, largest);
+            if (xTaskCreatePinnedToCoreWithCaps(
+                    WorkerTask, "summary_service", kWorkerTaskStackBytes, nullptr,
+                    followup_task_config::kPriorityGemini, nullptr,
+                    followup_task_config::kSystemCore,
+                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
                 ESP_LOGE(kTag, "Failed to start summary worker");
                 vQueueDelete(s_queue);
                 s_queue = nullptr;
