@@ -96,6 +96,9 @@ bool ConnectToNetwork(const std::string& ssid, const std::string& password,
 bool DisconnectFromNetwork(bool clear_saved_credentials = true);
 bool StartNetworkScan();
 bool ClearSavedCredentials();
+// Removes one saved network. If it is the one currently associated, disconnects.
+bool ForgetKnownNetwork(const std::string& ssid);
+int CopyKnownSsids(char ssids[][33], int max_count);
 void RecoverAfterLightSleep();
 
 UiState GetUiState();

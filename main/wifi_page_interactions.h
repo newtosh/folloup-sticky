@@ -20,6 +20,7 @@ enum class ActivateIntent : uint8_t {
     kOpenPasswordKeyboard,
     kStartNetworkScan,
     kToggleSelectedNetworkConnection,
+    kForgetSelectedNetwork,
 };
 
 enum class SecondaryActivateIntent : uint8_t {
@@ -56,6 +57,7 @@ struct ActivateCallbacks {
     std::function<void(bool disconnect_current_network,
                        const std::string& ssid,
                        const std::string& password)> toggle_selected_network_connection;
+    std::function<void(const std::string& ssid)> forget_selected_network;
 };
 
 struct SecondaryActivateCallbacks {

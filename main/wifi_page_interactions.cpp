@@ -60,8 +60,11 @@ ActivateResult HandlePrimaryActivate(WifiPageCoordinator& coordinator)
         };
     }
     if (coordinator.IsRoleFocused(page_navigation::NavigationItemRole::kWifiPageConnectButton)) {
+        const bool forget = coordinator.SelectedNetworkIsSaved() &&
+                            coordinator.password_input_state().value_text.empty();
         return {
-            .intent = ActivateIntent::kToggleSelectedNetworkConnection,
+            .intent = forget ? ActivateIntent::kForgetSelectedNetwork
+                             : ActivateIntent::kToggleSelectedNetworkConnection,
             .handled = true,
             .play_activate_cue = true,
             .disconnect_current_network = coordinator.SelectedNetworkIsCurrent(),
@@ -116,6 +119,11 @@ void ApplyPrimaryActivateResult(const ActivateResult& result,
                 callbacks.toggle_selected_network_connection(
                     result.disconnect_current_network, result.connect_ssid,
                     result.connect_password);
+            }
+            return;
+        case ActivateIntent::kForgetSelectedNetwork:
+            if (callbacks.forget_selected_network) {
+                callbacks.forget_selected_network(result.connect_ssid);
             }
             return;
         case ActivateIntent::kNone:

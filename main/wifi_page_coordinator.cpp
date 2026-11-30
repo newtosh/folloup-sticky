@@ -65,11 +65,34 @@ void WifiPageCoordinator::RefreshFromService(const wifi_service::UiState& ui_sta
     std::string previously_selected_ssid = SelectedNetworkSsid();
 
     networks_.clear();
-    networks_.reserve(scan_snapshot.networks.size() + 1);
+    char saved_ssids[5][33] = {};
+    const int saved_count = wifi_service::CopyKnownSsids(saved_ssids, 5);
+    networks_.reserve(scan_snapshot.networks.size() + static_cast<size_t>(saved_count) + 1);
+    for (int index = 0; index < saved_count; ++index) {
+        networks_.push_back({
+            .ssid = saved_ssids[index],
+            .current_network = ui_state.connected && ui_state.ssid == saved_ssids[index],
+            .saved_network = true,
+            .private_network = true,
+            .signal_strength = epaper_ui::NetworkSignalStrength::kMedium,
+        });
+    }
     for (const wifi_service::ScannedNetwork& network : scan_snapshot.networks) {
+        const auto already =
+            std::find_if(networks_.begin(), networks_.end(), [&](const NetworkEntry& entry) {
+                return entry.ssid == network.ssid;
+            });
+        if (already != networks_.end()) {
+            already->private_network = !network.IsOpen();
+            already->signal_strength = network.rssi >= -60
+                                           ? epaper_ui::NetworkSignalStrength::kStrong
+                                           : epaper_ui::NetworkSignalStrength::kMedium;
+            continue;
+        }
         networks_.push_back({
             .ssid = network.ssid,
             .current_network = ui_state.connected && ui_state.ssid == network.ssid,
+            .saved_network = false,
             .private_network = !network.IsOpen(),
             .signal_strength = network.rssi >= -60 ? epaper_ui::NetworkSignalStrength::kStrong
                                                    : epaper_ui::NetworkSignalStrength::kMedium,
@@ -85,6 +108,7 @@ void WifiPageCoordinator::RefreshFromService(const wifi_service::UiState& ui_sta
             networks_.push_back({
                 .ssid = ui_state.ssid,
                 .current_network = true,
+                .saved_network = false,
                 .private_network = true,
                 .signal_strength = ui_state.rssi >= -60 ? epaper_ui::NetworkSignalStrength::kStrong
                                                         : epaper_ui::NetworkSignalStrength::kMedium,
@@ -288,8 +312,9 @@ epaper_ui::WifiPageState WifiPageCoordinator::BuildState() const
         .label_text = "Scan",
         .selected = IsRoleFocused(page_navigation::NavigationItemRole::kWifiPageScanButton),
     };
+    const bool forget = SelectedNetworkIsSaved() && password_input_state_.value_text.empty();
     state.connect_button = {
-        .label_text = SelectedNetworkIsCurrent() ? "Disconnect" : "Connect",
+        .label_text = forget ? "Forget" : (SelectedNetworkIsCurrent() ? "Disconnect" : "Connect"),
         .selected = IsRoleFocused(page_navigation::NavigationItemRole::kWifiPageConnectButton),
     };
     return state;
@@ -337,6 +362,12 @@ std::string WifiPageCoordinator::SelectedNetworkSsid() const
         return {};
     }
     return networks_[static_cast<size_t>(selected_index)].ssid;
+}
+
+bool WifiPageCoordinator::SelectedNetworkIsSaved() const
+{
+    const int index = SelectedNetworkIndex();
+    return index >= 0 && networks_[static_cast<size_t>(index)].saved_network;
 }
 
 bool WifiPageCoordinator::SelectedNetworkIsCurrent() const

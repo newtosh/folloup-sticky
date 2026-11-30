@@ -406,6 +406,10 @@ ButtonResult ApplyWifiActivateResult(const wifi_page_interactions::ActivateResul
             }
             (void)wifi_service::ConnectToNetwork(ssid, password, true);
     };
+    callbacks.forget_selected_network = [](const std::string& ssid) {
+        (void)wifi_service::ForgetKnownNetwork(ssid);
+        ApplyWifiPageStateUpdate(display_service::RefreshMode::kFull);
+    };
     wifi_page_interactions::ApplyPrimaryActivateResult(activation, callbacks);
     if (result.footer_item != footer_runtime::FooterFocusItem::kNone) {
         result.interaction_result.play_feedback = false;

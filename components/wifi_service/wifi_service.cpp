@@ -33,6 +33,7 @@
 #include "nvs.h"
 #include "portal_net.h"
 #include "sdkconfig.h"
+#include "wifi_known_networks.h"
 
 namespace wifi_service {
 namespace {
@@ -82,6 +83,7 @@ constexpr const char* kPortalApiScanUri = "/api/scan";
 constexpr const char* kPortalApiConfigureUri = "/api/configure";
 constexpr const char* kPortalApiStatusUri = "/api/status";
 constexpr const char* kPortalApiDisconnectUri = "/api/disconnect";
+constexpr const char* kPortalApiForgetUri = "/api/forget";
 constexpr const char* kPortalIndexJsUri = "/index.js";
 constexpr const char* kPortalIndexCssUri = "/index.css";
 
@@ -138,6 +140,12 @@ std::atomic<uint32_t> s_wifi_stop_generation{0};
 std::atomic<uint32_t> s_ap_quiesce_done{0};
 std::mutex s_outbound_pause_mutex;
 int s_outbound_pause_depth = 0;
+
+bool GeminiOutboundActive()
+{
+    std::lock_guard<std::mutex> pause(s_outbound_pause_mutex);
+    return s_outbound_pause_depth > 0;
+}
 bool s_outbound_should_restore = false;
 std::atomic<bool> s_power_off_requested{false};
 esp_timer_handle_t s_ap_idle_timer = nullptr;
@@ -174,6 +182,11 @@ std::string s_ip_address;
 std::string s_ap_ssid;
 std::string s_ap_url = kApUrl;
 Credentials s_saved_credentials;
+KnownNetworkList* s_known = nullptr;
+bool s_boot_known_scan = false;
+bool s_failover_pending = false;
+bool s_failover_used = false;
+char s_failover_failed[kKnownSsidMax + 1] = {};
 Credentials s_active_credentials;
 ScanSnapshot s_scan_snapshot = {};
 std::mutex s_state_mutex;
@@ -231,7 +244,8 @@ UiState BuildUiStateLocked()
         .connected = s_connected,
         .access_point_mode = s_access_point_mode,
         .reconnecting = s_reconnecting,
-        .has_saved_credentials = s_saved_credentials.valid(),
+        .has_saved_credentials =
+            s_saved_credentials.valid() || (s_known != nullptr && s_known->count > 0),
         .ssid = s_current_ssid,
         .ip_address = s_ip_address,
         .ap_ssid = s_ap_ssid,
@@ -401,24 +415,150 @@ bool LoadString(nvs_handle_t handle, const char* key, std::string* out)
     return true;
 }
 
+KnownNetworkList* KnownList()
+{
+    if (s_known == nullptr) {
+        void* memory = heap_caps_calloc(1, sizeof(KnownNetworkList),
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (memory == nullptr) {
+            memory = heap_caps_calloc(1, sizeof(KnownNetworkList),
+                                      MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        }
+        s_known = static_cast<KnownNetworkList*>(memory);
+    }
+    return s_known;
+}
+
+uint8_t* KnownBlobBuffer()
+{
+    static uint8_t* buffer = nullptr;
+    if (buffer == nullptr) {
+        buffer = static_cast<uint8_t*>(
+            heap_caps_malloc(512, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (buffer == nullptr) {
+            buffer = static_cast<uint8_t*>(
+                heap_caps_malloc(512, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        }
+    }
+    return buffer;
+}
+
+bool LoadKnownBlob(nvs_handle_t handle, KnownNetworkList* list)
+{
+    size_t size = 0;
+    if (nvs_get_blob(handle, "nets", nullptr, &size) != ESP_OK || size == 0 || size > 512) {
+        return false;
+    }
+    uint8_t* bytes = KnownBlobBuffer();
+    if (bytes == nullptr || nvs_get_blob(handle, "nets", bytes, &size) != ESP_OK) {
+        return false;
+    }
+    return KnownNetworkListDecode(bytes, size, list);
+}
+
+bool StoreKnownBlob(nvs_handle_t handle, const KnownNetworkList* list)
+{
+    uint8_t* bytes = KnownBlobBuffer();
+    size_t written = 0;
+    if (bytes == nullptr || !KnownNetworkListEncode(list, bytes, 512, &written)) {
+        return false;
+    }
+    return nvs_set_blob(handle, "nets", bytes, written) == ESP_OK;
+}
+
+bool PersistKnownList()
+{
+    KnownNetworkList* list = KnownList();
+    uint8_t* bytes = static_cast<uint8_t*>(
+        heap_caps_malloc(512, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (bytes == nullptr) {
+        bytes = static_cast<uint8_t*>(
+            heap_caps_malloc(512, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    }
+    if (list == nullptr || bytes == nullptr) {
+        heap_caps_free(bytes);
+        return false;
+    }
+    size_t written = 0;
+    char legacy_ssid[kKnownSsidMax + 1] = {};
+    char legacy_password[kKnownPasswordMax + 1] = {};
+    bool have_legacy = false;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        if (!KnownNetworkListEncode(list, bytes, 512, &written)) {
+            heap_caps_free(bytes);
+            return false;
+        }
+        const int preferred = KnownNetworkListPreferred(list);
+        const int index = preferred >= 0 ? preferred : (list->count > 0 ? 0 : -1);
+        if (index >= 0) {
+            std::snprintf(legacy_ssid, sizeof(legacy_ssid), "%s", list->items[index].ssid);
+            std::snprintf(legacy_password, sizeof(legacy_password), "%s",
+                          list->items[index].password);
+            have_legacy = true;
+        }
+    }
+    nvs_handle_t handle = 0;
+    if (nvs_open(kNvsNamespace, NVS_READWRITE, &handle) != ESP_OK) {
+        heap_caps_free(bytes);
+        return false;
+    }
+    bool ok = nvs_set_blob(handle, "nets", bytes, written) == ESP_OK && nvs_commit(handle) == ESP_OK;
+    if (ok) {
+        // Legacy keys are updated only after the list blob commits, so a power
+        // loss cannot drop the list. They stay as a fallback for older firmware.
+        if (have_legacy) {
+            nvs_set_str(handle, kSsidKey, legacy_ssid);
+            nvs_set_str(handle, kPasswordKey, legacy_password);
+        } else {
+            nvs_erase_key(handle, kSsidKey);
+            nvs_erase_key(handle, kPasswordKey);
+        }
+        ok = nvs_commit(handle) == ESP_OK;
+    }
+    nvs_close(handle);
+    heap_caps_free(bytes);
+    return ok;
+}
+
 void ReloadSavedCredentials()
 {
-    Credentials credentials = {};
+    KnownNetworkList* list = KnownList();
     nvs_handle_t handle = 0;
-    esp_err_t err = nvs_open(kNvsNamespace, NVS_READONLY, &handle);
-    if (err == ESP_OK) {
-        LoadString(handle, kSsidKey, &credentials.ssid);
-        LoadString(handle, kPasswordKey, &credentials.password);
+    if (list != nullptr && nvs_open(kNvsNamespace, NVS_READWRITE, &handle) == ESP_OK) {
+        if (!LoadKnownBlob(handle, list)) {
+            std::string legacy_ssid;
+            std::string legacy_password;
+            LoadString(handle, kSsidKey, &legacy_ssid);
+            LoadString(handle, kPasswordKey, &legacy_password);
+            if (KnownNetworkListMigrateLegacy(list, legacy_ssid.c_str(),
+                                              legacy_password.c_str())) {
+                if (StoreKnownBlob(handle, list) && nvs_commit(handle) == ESP_OK) {
+                    ESP_LOGI(kTag, "Migrated the saved Wi-Fi network into the known list");
+                }
+            }
+        }
         nvs_close(handle);
     }
 
-    if (!credentials.valid()) {
-        credentials.ssid = CONFIG_FOLLOWUP_WIFI_STA_SSID;
-        credentials.password = CONFIG_FOLLOWUP_WIFI_STA_PASSWORD;
+    Credentials preferred = {};
+    bool boot_scan = false;
+    if (list != nullptr && list->count > 0) {
+        const int index = KnownNetworkListPreferred(list);
+        if (index >= 0) {
+            preferred.ssid = list->items[index].ssid;
+            preferred.password = list->items[index].password;
+        } else {
+            boot_scan = true;
+        }
+    } else {
+        preferred.ssid = CONFIG_FOLLOWUP_WIFI_STA_SSID;
+        preferred.password = CONFIG_FOLLOWUP_WIFI_STA_PASSWORD;
     }
 
     std::lock_guard<std::mutex> lock(s_state_mutex);
-    s_saved_credentials = std::move(credentials);
+    s_boot_known_scan = boot_scan;
+    s_saved_credentials = std::move(preferred);
     if (!s_active_credentials.valid()) {
         s_active_credentials = s_saved_credentials;
     }
@@ -454,27 +594,21 @@ void SaveWifiEnabledToNvs(bool enabled)
 
 bool SaveCredentials(const std::string& ssid, const std::string& password)
 {
-    nvs_handle_t handle = 0;
-    esp_err_t err = nvs_open(kNvsNamespace, NVS_READWRITE, &handle);
-    if (err != ESP_OK) {
-        ESP_LOGE(kTag, "Failed to open NVS for Wi-Fi credentials: %s", esp_err_to_name(err));
+    KnownNetworkList* list = KnownList();
+    if (list == nullptr) {
         return false;
     }
-
-    err = nvs_set_str(handle, kSsidKey, ssid.c_str());
-    if (err == ESP_OK) {
-        err = nvs_set_str(handle, kPasswordKey, password.c_str());
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        if (KnownNetworkListAddOrUpdate(list, ssid.c_str(), password.c_str()) ==
+            KnownAddResult::kRejected) {
+            return false;
+        }
     }
-    if (err == ESP_OK) {
-        err = nvs_commit(handle);
-    }
-    nvs_close(handle);
-
-    if (err != ESP_OK) {
-        ESP_LOGE(kTag, "Failed to save Wi-Fi credentials: %s", esp_err_to_name(err));
+    if (!PersistKnownList()) {
+        ESP_LOGE(kTag, "Failed to save the known Wi-Fi list");
         return false;
     }
-
     std::lock_guard<std::mutex> lock(s_state_mutex);
     s_saved_credentials = Credentials{.ssid = ssid, .password = password};
     return true;
@@ -489,6 +623,16 @@ bool ClearCredentialsFromNvs()
         return false;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        if (KnownList() != nullptr) {
+            KnownNetworkListClear(KnownList());
+        }
+    }
+    if (!PersistKnownList()) {
+        nvs_close(handle);
+        return false;
+    }
     err = nvs_erase_key(handle, kSsidKey);
     if (err == ESP_ERR_NVS_NOT_FOUND) {
         err = ESP_OK;
@@ -530,6 +674,7 @@ void UpdateAccessPointIdentity()
 }
 
 void StopCaptiveDns();  // defined below, near the captive-portal handlers
+void ScheduleDelayedReconnect(int64_t delay_us);
 
 void StopConfigPortal()
 {
@@ -664,6 +809,17 @@ cJSON* BuildStatusJson(const UiState& ui_state, const ScanSnapshot* scan_snapsho
     cJSON_AddBoolToObject(root, "access_point_mode", ui_state.access_point_mode);
     cJSON_AddBoolToObject(root, "has_saved_credentials", ui_state.has_saved_credentials);
     cJSON_AddStringToObject(root, "ssid", ui_state.ssid.c_str());
+    if (KnownList() != nullptr) {
+        cJSON* saved = cJSON_AddArrayToObject(root, "saved");
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        for (int index = 0; index < KnownList()->count; ++index) {
+            cJSON* item = cJSON_CreateObject();
+            cJSON_AddStringToObject(item, "ssid", KnownList()->items[index].ssid);
+            cJSON_AddBoolToObject(item, "connected",
+                                  ui_state.connected && ui_state.ssid == KnownList()->items[index].ssid);
+            cJSON_AddItemToArray(saved, item);
+        }
+    }
     cJSON_AddNumberToObject(root, "rssi", ui_state.rssi);
     cJSON_AddStringToObject(root, "ip_address", ui_state.ip_address.c_str());
     cJSON_AddStringToObject(root, "ap_ssid", ui_state.ap_ssid.c_str());
@@ -1172,11 +1328,36 @@ esp_err_t HandlePortalConfigure(httpd_req_t* request)
     return SendJsonResponse(request, 200, root);
 }
 
+esp_err_t HandlePortalForget(httpd_req_t* request)
+{
+    const std::string body = ReadRequestBody(request);
+    std::string ssid;
+    cJSON* root = cJSON_ParseWithLength(body.c_str(), body.size());
+    if (root != nullptr) {
+        cJSON* ssid_item = cJSON_GetObjectItemCaseSensitive(root, "ssid");
+        if (cJSON_IsString(ssid_item) && ssid_item->valuestring != nullptr) {
+            ssid = ssid_item->valuestring;
+        }
+        cJSON_Delete(root);
+    }
+    if (ssid.empty() || !ForgetKnownNetwork(ssid)) {
+        cJSON* error = cJSON_CreateObject();
+        cJSON_AddBoolToObject(error, "success", false);
+        cJSON_AddStringToObject(error, "message", "Could not forget that network");
+        return SendJsonResponse(request, 400, error);
+    }
+    cJSON* ok = cJSON_CreateObject();
+    cJSON_AddBoolToObject(ok, "success", true);
+    cJSON_AddStringToObject(ok, "message", "Forgot network");
+    cJSON_AddStringToObject(ok, "ssid", ssid.c_str());
+    return SendJsonResponse(request, 200, ok);
+}
+
 esp_err_t HandlePortalDisconnect(httpd_req_t* request)
 {
     const bool was_connected = IsConnected();
     const UiState previous = GetUiState();
-    if (!DisconnectFromNetwork(true)) {
+    if (!DisconnectFromNetwork(false)) {
         cJSON* root = cJSON_CreateObject();
         cJSON_AddBoolToObject(root, "success", false);
         cJSON_AddStringToObject(root, "message", "Failed to disconnect Wi-Fi");
@@ -1186,8 +1367,7 @@ esp_err_t HandlePortalDisconnect(httpd_req_t* request)
     cJSON* root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "success", true);
     const std::string message =
-        was_connected ? "Disconnected and cleared credentials for " + previous.ssid
-                      : "Cleared saved Wi-Fi credentials";
+        was_connected ? "Disconnected from " + previous.ssid : "Disconnected";
     cJSON_AddStringToObject(root, "message", message.c_str());
     return SendJsonResponse(request, 200, root);
 }
@@ -1261,6 +1441,12 @@ void StartConfigPortal()
         .handler = HandlePortalStatus,
         .user_ctx = nullptr,
     };
+    httpd_uri_t forget = {
+        .uri = kPortalApiForgetUri,
+        .method = HTTP_POST,
+        .handler = HandlePortalForget,
+        .user_ctx = nullptr,
+    };
     httpd_uri_t disconnect = {
         .uri = kPortalApiDisconnectUri,
         .method = HTTP_POST,
@@ -1285,6 +1471,7 @@ void StartConfigPortal()
         RegisterRoute(s_portal_server, &configure) != ESP_OK ||
         RegisterRoute(s_portal_server, &status) != ESP_OK ||
         RegisterRoute(s_portal_server, &disconnect) != ESP_OK ||
+        RegisterRoute(s_portal_server, &forget) != ESP_OK ||
         RegisterRoute(s_portal_server, &index_js) != ESP_OK ||
         RegisterRoute(s_portal_server, &index_css) != ESP_OK) {
         StopConfigPortal();
@@ -1656,6 +1843,16 @@ bool ReconnectStationInPlace(const Credentials& credentials)
 
 void StartStationAttempt(bool allow_ap_fallback)
 {
+    if (s_boot_known_scan) {
+        s_boot_known_scan = false;
+        s_failover_pending = true;
+        s_failover_failed[0] = '\0';
+        s_reconnecting = true;
+        if (GeminiOutboundActive() || !StartNetworkScan()) {
+            ScheduleDelayedReconnect(5LL * 1000 * 1000);
+        }
+        return;
+    }
     ResolveInFlightScan(ESP_ERR_INVALID_STATE);
     InitializeStack();
     ReloadSavedCredentials();
@@ -1826,6 +2023,14 @@ void DisconnectStationNow(bool clear_saved_credentials)
 // the snapshot in kRunning; this only does the radio work.
 void StartNetworkScanNow()
 {
+    if (GeminiOutboundActive()) {
+        ESP_LOGI(kTag, "Scan deferred: Gemini handshake in progress");
+        ResolveInFlightScan(ESP_ERR_INVALID_STATE);
+        if (s_failover_pending) {
+            ScheduleDelayedReconnect(5LL * 1000 * 1000);
+        }
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
         if (s_scan_snapshot.state != ScanState::kRunning) {
@@ -1993,6 +2198,69 @@ void TransitionWorker(void*)
     }
 }
 
+void ConsiderKnownFailover(bool scan_ok)
+{
+    bool pending = false;
+    char failed[kKnownSsidMax + 1] = {};
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        pending = s_failover_pending;
+        std::snprintf(failed, sizeof(failed), "%s", s_failover_failed);
+    }
+    if (!pending) {
+        return;
+    }
+    KnownNetworkList* list = KnownList();
+    int chosen = -1;
+    if (scan_ok && list != nullptr) {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        EXT_RAM_BSS_ATTR static KnownScanHit hits[32];
+        FOLLOUP_EXT_RAM_BSS_CHECK(hits);
+        int hit_count = 0;
+        for (const ScannedNetwork& network : s_scan_snapshot.networks) {
+            if (hit_count >= 32) {
+                break;
+            }
+            hits[hit_count++] = {.ssid = network.ssid.c_str(), .rssi = network.rssi};
+        }
+        chosen = failed[0] == '\0'
+                     ? KnownNetworkListSelectForBoot(list, hits, hit_count)
+                     : KnownNetworkListSelectFailover(list, hits, hit_count, failed);
+    }
+    if (chosen < 0 || list == nullptr) {
+        {
+            std::lock_guard<std::mutex> lock(s_state_mutex);
+            s_failover_pending = false;
+            s_failover_failed[0] = '\0';
+            s_reconnect_suspended = true;
+            s_reconnecting = false;
+        }
+        ESP_LOGW(kTag, "No other known network in range; reconnect standing down");
+        Notify(State::kDisconnected, "RECONNECT_EXHAUSTED");
+        return;
+    }
+    Credentials next = {};
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        next.ssid = list->items[chosen].ssid;
+        next.password = list->items[chosen].password;
+        s_failover_pending = false;
+        s_failover_failed[0] = '\0';
+        s_failover_used = failed[0] != '\0';
+        s_active_credentials = next;
+        s_saved_credentials = next;
+        s_reconnect_attempts = 0;
+        s_reconnect_suspended = false;
+        s_reconnecting = true;
+        s_current_ssid = next.ssid;
+    }
+    ESP_LOGI(kTag, "Joining known network %s", next.ssid.c_str());
+    if (!QueueTransition(TransitionRequest::kStartStation)) {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        s_reconnecting = false;
+    }
+}
+
 void HandleScanDoneEvent(void* event_data)
 {
     if (s_scan_timeout_timer != nullptr) {
@@ -2010,6 +2278,7 @@ void HandleScanDoneEvent(void* event_data)
             s_scan_snapshot.networks.clear();
         }
         Notify(State::kScanFailed, "SCAN_FAILED");
+        ConsiderKnownFailover(false);
         return;
     }
 
@@ -2025,6 +2294,7 @@ void HandleScanDoneEvent(void* event_data)
                 s_scan_snapshot.networks.clear();
             }
             Notify(State::kScanFailed, "SCAN_FAILED");
+            ConsiderKnownFailover(false);
             return;
         }
         ap_count = count_to_copy;
@@ -2053,6 +2323,7 @@ void HandleScanDoneEvent(void* event_data)
     }
     Notify(success ? State::kScanCompleted : State::kScanFailed,
            success ? "NETWORK_SCAN_COMPLETE" : "SCAN_FAILED");
+    ConsiderKnownFailover(success);
 }
 
 // 0 = reconnect now. With the AP on and a phone attached: 15 s, then +5 s per attempt, max 30 s.
@@ -2120,6 +2391,12 @@ void OnReconnectDelayElapsed(void*)
         esp_timer_start_once(s_reconnect_delay_timer, kReconnectDelayScanBusyUs);
         return;
     }
+    if (s_failover_pending) {
+        if (GeminiOutboundActive() || !StartNetworkScan()) {
+            ScheduleDelayedReconnect(5LL * 1000 * 1000);
+        }
+        return;
+    }
     if (!QueueTransition(TransitionRequest::kStartStation)) {
         std::lock_guard<std::mutex> lock(s_state_mutex);
         s_reconnecting = false;
@@ -2162,11 +2439,21 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
                 const bool eligible = s_wifi_enabled && credentials.valid() &&
                                       !s_reconnecting && !s_reconnect_suspended;
                 if (eligible && s_reconnect_attempts >= kMaxReconnectAttempts) {
-                    // Out of range the AP is simply not there, so retrying forever only
-                    // burns the radio. Stand down and wait for user intent -- a connect,
-                    // a scan, or a Wi-Fi toggle -- to re-arm the loop.
-                    s_reconnect_suspended = true;
-                    attempts_exhausted = true;
+                    // One look for another known network, then the existing stand-down.
+                    // The AP stays off either way.
+                    const bool can_failover = !s_failover_used && s_known != nullptr &&
+                                              s_known->count > 1;
+                    if (can_failover) {
+                        std::snprintf(s_failover_failed, sizeof(s_failover_failed), "%s",
+                                      credentials.ssid.c_str());
+                        s_failover_pending = true;
+                        s_reconnecting = true;
+                        should_reconnect = true;
+                    } else {
+                        s_reconnect_suspended = true;
+                        s_failover_used = false;
+                        attempts_exhausted = true;
+                    }
                 } else if (eligible) {
                     ++s_reconnect_attempts;
                     should_reconnect = true;
@@ -2195,7 +2482,12 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
                          attempt, kMaxReconnectAttempts,
                          reconnect_ssid.empty() ? "<unknown>" : reconnect_ssid.c_str());
                 const int64_t delay_us = ReconnectDelayForApClientsUs(attempt);
-                if (delay_us > 0) {
+                if (s_failover_pending) {
+                    const int64_t wait_us = delay_us > 0 ? delay_us : 5LL * 1000 * 1000;
+                    if (delay_us > 0 || GeminiOutboundActive() || !StartNetworkScan()) {
+                        ScheduleDelayedReconnect(wait_us);
+                    }
+                } else if (delay_us > 0) {
                     ScheduleDelayedReconnect(delay_us);
                     ESP_LOGI(kTag, "AP client connected: reconnect %d/%d delayed %d s", attempt,
                              kMaxReconnectAttempts, static_cast<int>(delay_us / 1000000));
@@ -2237,6 +2529,7 @@ void HandleIpEvent(int32_t event_id, void* event_data)
         s_reconnecting = false;
         s_reconnect_attempts = 0;
         s_reconnect_suspended = false;
+        s_failover_used = false;
         s_connected = true;
         s_ip_address = ip_address;
         s_rssi = rssi;
@@ -2245,6 +2538,12 @@ void HandleIpEvent(int32_t event_id, void* event_data)
             persist_credentials = true;
             s_persist_active_credentials_on_success = false;
         }
+        if (KnownList() != nullptr && s_active_credentials.valid()) {
+            KnownNetworkListMarkConnected(KnownList(), s_active_credentials.ssid.c_str());
+        }
+    }
+    if (KnownList() != nullptr) {
+        (void)PersistKnownList();
     }
 
     if (persist_credentials) {
@@ -2557,7 +2856,15 @@ void RestoreAccessPointAfterOutbound()
 
 bool ConnectToNetwork(const std::string& ssid, const std::string& password, bool save_on_success)
 {
-    if (ssid.empty() || ssid.size() >= 65 || password.size() >= 65) {
+    std::string effective_password = password;
+    if (effective_password.empty() && KnownList() != nullptr) {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        const int index = KnownNetworkListFind(KnownList(), ssid.c_str());
+        if (index >= 0) {
+            effective_password = KnownList()->items[index].password;
+        }
+    }
+    if (ssid.empty() || ssid.size() > kKnownSsidMax || effective_password.size() > kKnownPasswordMax) {
         return false;
     }
 
@@ -2565,11 +2872,14 @@ bool ConnectToNetwork(const std::string& ssid, const std::string& password, bool
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
         s_wifi_enabled = true;
-        s_active_credentials = {.ssid = ssid, .password = password};
+        s_active_credentials = {.ssid = ssid, .password = effective_password};
         s_persist_active_credentials_on_success = save_on_success;
         s_current_ssid = ssid;
         s_reconnect_attempts = 0;
         s_reconnect_suspended = false;
+        s_failover_pending = false;
+        s_failover_used = false;
+        s_failover_failed[0] = '\0';
     }
 
     return QueueTransition(TransitionRequest::kStartStation);
@@ -2587,6 +2897,10 @@ bool DisconnectFromNetwork(bool clear_saved_credentials)
 
 bool StartNetworkScan()
 {
+    if (GeminiOutboundActive()) {
+        ESP_LOGI(kTag, "Scan denied: Gemini handshake in progress");
+        return false;
+    }
     InitializeStack();
     bool preempt_connection = false;
     {
@@ -2847,6 +3161,50 @@ bool ShutdownForPowerOff(uint32_t timeout_ms)
     ESP_LOGW(kTag, "Wi-Fi stop for power-off timed out; esp_wifi_stop -> %s",
              esp_err_to_name(err));
     return false;
+}
+
+bool ForgetKnownNetwork(const std::string& ssid)
+{
+    KnownNetworkList* list = KnownList();
+    if (list == nullptr || ssid.empty()) {
+        return false;
+    }
+    bool removed = false;
+    bool disconnect = false;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        removed = KnownNetworkListForget(list, ssid.c_str());
+        disconnect = removed && s_current_ssid == ssid;
+        if (removed && s_saved_credentials.ssid == ssid) {
+            s_saved_credentials = {};
+        }
+        if (removed && s_active_credentials.ssid == ssid) {
+            s_active_credentials = {};
+        }
+    }
+    if (!removed) {
+        return false;
+    }
+    if (!PersistKnownList()) {
+        ESP_LOGW(kTag, "Forgot %s in memory but NVS update failed", ssid.c_str());
+    }
+    if (disconnect) {
+        (void)DisconnectFromNetwork(false);
+    }
+    return true;
+}
+
+int CopyKnownSsids(char ssids[][33], int max_count)
+{
+    if (ssids == nullptr || max_count <= 0 || KnownList() == nullptr) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(s_state_mutex);
+    const int count = KnownList()->count < max_count ? KnownList()->count : max_count;
+    for (int index = 0; index < count; ++index) {
+        std::snprintf(ssids[index], 33, "%s", KnownList()->items[index].ssid);
+    }
+    return count;
 }
 
 }  // namespace wifi_service
