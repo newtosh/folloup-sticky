@@ -26,8 +26,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "lwip/sockets.h"
 #include "nvs.h"
+#include "portal_net.h"
 #include "sdkconfig.h"
 
 namespace wifi_service {
@@ -611,42 +613,59 @@ esp_err_t RegisterRoute(httpd_handle_t server, const httpd_uri_t* handler)
 }
 
 // --- Captive portal --------------------------------------------------------------------------
-// A minimal DNS server answers every query with the AP IP (192.168.4.1), and an httpd 404 handler
-// 302-redirects any unrecognised request (OS connectivity probes, unknown hosts) to the portal.
+// A minimal DNS server answers the OS connectivity-check names (captive_dns.h) with the AP IP
+// (192.168.4.1) and NXDOMAIN for everything else, and an httpd 404 handler 302-redirects any
+// unrecognised request (the OS connectivity probes) to the portal.
 // Together these make phones/laptops auto-pop the "Sign in to network" browser on join, instead of
 // the user having to type the IP.
 
 constexpr uint16_t kCaptiveDnsPort = 53;
 constexpr const char* kApRedirectUrl = "http://192.168.4.1/";
 
+// The DNS task is created once, with its stack in PSRAM, and then lives for the rest of the boot:
+// it opens its socket while the portal is wanted and closes it (and idles) when it isn't. That
+// moves the 4 KB stack it used to take out of internal RAM, and a quick Stop/Start (AP restart)
+// can no longer race a self-deleting task. The task only does socket I/O and logging, never flash
+// writes, so a PSRAM stack is safe.
 TaskHandle_t s_dns_task = nullptr;
-int s_dns_socket = -1;
-std::atomic<bool> s_dns_stop{false};
+std::atomic<bool> s_dns_wanted{false};
+constexpr uint32_t kDnsTaskStack = 5120;  // PSRAM, so headroom is free
 
 // Portal diagnostics, logged at INFO so a serial capture shows whether a phone ever reaches us.
 std::atomic<uint32_t> s_diag_dns_queries{0};
+std::atomic<uint32_t> s_diag_dns_captive{0};
 std::atomic<uint32_t> s_diag_http_requests{0};
 std::atomic<uint32_t> s_diag_http_open{0};
 std::atomic<int> s_diag_http_live{0};
 constexpr uint32_t kDiagLogFirstDnsQueries = 15;
 constexpr int64_t kDiagHeartbeatUs = 10 * 1000 * 1000;
 
+enum class PortalDiagReason : int { kNone = 0, kPortalStarted, kApClientJoined, kApClientLeft };
+std::atomic<int> s_diag_pending{0};  // bitmask of PortalDiagReason, consumed by the DNS task
+
+// Heap snapshots are logged only from the captive DNS task (PSRAM stack, 4 KB), never from the
+// small event/transition task stacks that observe the events.
+void RequestPortalHeartbeat(PortalDiagReason reason)
+{
+    s_diag_pending.fetch_or(1 << static_cast<int>(reason), std::memory_order_relaxed);
+}
+
 void LogPortalHeartbeat(const char* reason)
 {
     wifi_sta_list_t stations = {};
     const int sta_count = esp_wifi_ap_get_sta_list(&stations) == ESP_OK ? stations.num : -1;
+    const portal_net::SendCounters sends = portal_net::GetSendCounters();
+    char heap[200];
+    portal_net::FormatHeap(heap, sizeof(heap));
     ESP_LOGI(kTag,
-             "Portal diag (%s): ap_clients=%d dns_queries=%lu http_conns=%lu live=%d "
-             "http_requests=%lu heap_internal_free=%u largest=%u min_ever=%u psram_free=%u",
+             "Portal diag (%s): ap_clients=%d dns_queries=%lu captive_answers=%lu http_conns=%lu "
+             "live=%d http_requests=%lu send_failed=%lu slow_sends=%lu | %s",
              reason, sta_count, static_cast<unsigned long>(s_diag_dns_queries.load()),
+             static_cast<unsigned long>(s_diag_dns_captive.load()),
              static_cast<unsigned long>(s_diag_http_open.load()), s_diag_http_live.load(),
              static_cast<unsigned long>(s_diag_http_requests.load()),
-             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-             static_cast<unsigned>(
-                 heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-             static_cast<unsigned>(
-                 heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+             static_cast<unsigned long>(sends.responses_failed),
+             static_cast<unsigned long>(sends.slow_sends), heap);
 }
 
 void LogPortalRequest(httpd_req_t* request, int status, size_t bytes, esp_err_t err,
@@ -663,7 +682,7 @@ void LogPortalRequest(httpd_req_t* request, int status, size_t bytes, esp_err_t 
              status, static_cast<unsigned>(bytes), esp_err_to_name(err), note);
 }
 
-esp_err_t OnPortalSocketOpen(httpd_handle_t, int sockfd)
+esp_err_t OnPortalSocketOpen(httpd_handle_t server, int sockfd)
 {
     s_diag_http_open.fetch_add(1);
     const int live = s_diag_http_live.fetch_add(1) + 1;
@@ -678,7 +697,11 @@ esp_err_t OnPortalSocketOpen(httpd_handle_t, int sockfd)
             inet6_ntoa_r(peer.sin6_addr, peer_text, sizeof(peer_text));
         }
     }
-    ESP_LOGI(kTag, "HTTP conn open fd=%d peer=%s live=%d", sockfd, peer_text, live);
+    // Every response on this session (pages, JSON, redirects, /api/logs) goes out through the
+    // bounded, chunked sender, which resets the connection if it can't be delivered.
+    const esp_err_t err = portal_net::AttachRobustSend(server, sockfd);
+    ESP_LOGI(kTag, "HTTP conn open fd=%d peer=%s live=%d robust_send=%s", sockfd, peer_text, live,
+             esp_err_to_name(err));
     return ESP_OK;
 }
 
@@ -689,20 +712,73 @@ void OnPortalSocketClose(httpd_handle_t, int sockfd)
     close(sockfd);  // a custom close_fn owns closing the socket
 }
 
+int OpenCaptiveDnsSocket()
+{
+    const int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) {
+        ESP_LOGW(kTag, "Captive DNS socket create failed: errno=%d", errno);
+        return -1;
+    }
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(kCaptiveDnsPort);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        ESP_LOGW(kTag, "Captive DNS bind failed: errno=%d", errno);
+        close(fd);
+        return -1;
+    }
+    timeval tv = {};
+    tv.tv_sec = 1;  // wake periodically so a stop request is observed promptly
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ESP_LOGI(kTag, "Captive DNS listening on UDP %u (fd=%d)", kCaptiveDnsPort, fd);
+    return fd;
+}
+
 void CaptiveDnsTask(void*)
 {
     uint8_t rx[512];
     uint8_t tx[512];
-    int64_t next_heartbeat_us = esp_timer_get_time() + kDiagHeartbeatUs;
-    while (!s_dns_stop.load(std::memory_order_relaxed)) {
+    int fd = -1;
+    int64_t next_heartbeat_us = 0;
+    for (;;) {
+        const bool wanted = s_dns_wanted.load(std::memory_order_relaxed);
+        if (!wanted && fd >= 0) {
+            close(fd);
+            fd = -1;
+            ESP_LOGI(kTag, "Captive DNS stopped");
+        }
+        if (!wanted) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // StartCaptiveDns() wakes us
+            continue;
+        }
+        if (fd < 0) {
+            fd = OpenCaptiveDnsSocket();
+            if (fd < 0) {
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));  // retry (e.g. port still in use)
+                continue;
+            }
+            next_heartbeat_us = esp_timer_get_time() + kDiagHeartbeatUs;
+        }
+
+        const int pending = s_diag_pending.exchange(0, std::memory_order_relaxed);
+        if (pending & (1 << static_cast<int>(PortalDiagReason::kPortalStarted))) {
+            LogPortalHeartbeat("portal started");
+        }
+        if (pending & (1 << static_cast<int>(PortalDiagReason::kApClientJoined))) {
+            LogPortalHeartbeat("AP client joined");
+        }
+        if (pending & (1 << static_cast<int>(PortalDiagReason::kApClientLeft))) {
+            LogPortalHeartbeat("AP client left");
+        }
         if (esp_timer_get_time() >= next_heartbeat_us) {
             LogPortalHeartbeat("periodic");
             next_heartbeat_us = esp_timer_get_time() + kDiagHeartbeatUs;
         }
         sockaddr_in client = {};
         socklen_t client_len = sizeof(client);
-        const int len = recvfrom(s_dns_socket, rx, sizeof(rx), 0,
-                                 reinterpret_cast<sockaddr*>(&client), &client_len);
+        const int len = recvfrom(fd, rx, sizeof(rx), 0, reinterpret_cast<sockaddr*>(&client),
+                                 &client_len);
         if (len < 12) {
             continue;  // recv timeout (SO_RCVTIMEO) or a malformed/too-short query
         }
@@ -715,7 +791,13 @@ void CaptiveDnsTask(void*)
         }
 
         const uint32_t query_number = s_diag_dns_queries.fetch_add(1) + 1;
-        if (query_number <= kDiagLogFirstDnsQueries || query_number % 50 == 0) {
+        const bool captive_host = reply.verdict != captive_dns::Verdict::kNxDomain;
+        if (captive_host) {
+            s_diag_dns_captive.fetch_add(1);
+        }
+        // Always log the connectivity-check names (captive.apple.com & co.: few, and the ones
+        // that matter for the "Sign in" sheet); sample the NXDOMAIN background noise.
+        if (captive_host || query_number <= kDiagLogFirstDnsQueries || query_number % 50 == 0) {
             char from[16] = {};
             inet_ntoa_r(client.sin_addr, from, sizeof(from));
             ESP_LOGI(kTag, "DNS #%lu from %s qtype=%u %.96s -> %s",
@@ -726,65 +808,47 @@ void CaptiveDnsTask(void*)
                          : captive_dns::VerdictName(reply.verdict));
         }
 
-        sendto(s_dns_socket, tx, reply.length, 0, reinterpret_cast<sockaddr*>(&client),
-               client_len);
+        sendto(fd, tx, reply.length, 0, reinterpret_cast<sockaddr*>(&client), client_len);
     }
-
-    if (s_dns_socket >= 0) {
-        close(s_dns_socket);
-        s_dns_socket = -1;
-    }
-    s_dns_task = nullptr;
-    vTaskDelete(nullptr);
 }
 
 void StartCaptiveDns()
 {
+    s_dns_wanted.store(true, std::memory_order_relaxed);
     if (s_dns_task != nullptr) {
+        xTaskNotifyGive(s_dns_task);
         return;
     }
-    s_dns_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s_dns_socket < 0) {
-        ESP_LOGW(kTag, "Captive DNS socket create failed");
+    if (xTaskCreatePinnedToCoreWithCaps(CaptiveDnsTask, "captive_dns", kDnsTaskStack, nullptr, 5,
+                                        &s_dns_task, tskNO_AFFINITY,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
+        ESP_LOGI(kTag, "Captive DNS task started (stack %lu B in PSRAM)",
+                 static_cast<unsigned long>(kDnsTaskStack));
         return;
     }
-    sockaddr_in addr = {};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(kCaptiveDnsPort);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(s_dns_socket, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        ESP_LOGW(kTag, "Captive DNS bind failed: errno=%d", errno);
-        close(s_dns_socket);
-        s_dns_socket = -1;
+    // No PSRAM (or it is full): fall back to an internal-RAM stack, as before.
+    if (xTaskCreate(CaptiveDnsTask, "captive_dns", kDnsTaskStack, nullptr, 5, &s_dns_task) ==
+        pdPASS) {
+        ESP_LOGW(kTag, "Captive DNS task started with an internal-RAM stack (PSRAM alloc failed)");
         return;
     }
-    timeval tv = {};
-    tv.tv_sec = 1;  // wake periodically so the stop flag is observed promptly
-    setsockopt(s_dns_socket, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-    s_dns_stop.store(false, std::memory_order_relaxed);
-    if (xTaskCreate(CaptiveDnsTask, "captive_dns", 4096, nullptr, 5, &s_dns_task) != pdPASS) {
-        ESP_LOGW(kTag, "Captive DNS task create failed");
-        close(s_dns_socket);
-        s_dns_socket = -1;
-        s_dns_task = nullptr;
-        return;
-    }
-    ESP_LOGI(kTag, "Captive DNS listening on UDP %u (fd=%d)", kCaptiveDnsPort, s_dns_socket);
+    s_dns_task = nullptr;
+    s_dns_wanted.store(false, std::memory_order_relaxed);
+    ESP_LOGW(kTag, "Captive DNS task create failed");
 }
 
 void StopCaptiveDns()
 {
-    // The task observes the flag on its next recv timeout (~1s), closes the socket, and self-deletes.
-    s_dns_stop.store(true, std::memory_order_relaxed);
+    // The task notices on its next recv timeout (<= 1 s), closes the socket and idles.
+    s_dns_wanted.store(false, std::memory_order_relaxed);
 }
 
 esp_err_t HandleCaptivePortalRedirect(httpd_req_t* request, httpd_err_code_t)
 {
     httpd_resp_set_status(request, "302 Found");
     httpd_resp_set_hdr(request, "Location", kApRedirectUrl);
-    // Every hostname resolves to us, so phones aim all of their background HTTP traffic (OS
-    // connectivity probes, app check-ins) at this server. Don't let those keep-alive sockets
+    // The connectivity-check hostnames resolve to us, so phones aim their probes (and any other
+    // HTTP that reaches us) at this server. Don't let those keep-alive sockets
     // squat on the small session table: close each redirected connection once it is answered.
     httpd_resp_set_hdr(request, "Connection", "close");
     const esp_err_t err = httpd_resp_send(request, "", 0);
@@ -1036,8 +1100,9 @@ void StartConfigPortal()
     static_assert(kPortalMaxSessions >= 4,
                   "Raise CONFIG_LWIP_MAX_SOCKETS: the portal needs room for parallel page loads");
     config.max_open_sockets = kPortalMaxSessions;
-    // A send that has to wait for Wi-Fi TX buffers can stall for a few seconds when internal
-    // RAM is tight; give it 10 s instead of 5 before httpd drops the connection with EAGAIN.
+    // Sends don't use SO_SNDTIMEO any more: OnPortalSocketOpen routes each session through
+    // portal_net's non-blocking sender (MSS-sized writes, 10 ms yields, 6 s no-progress / 15 s
+    // overall limits, then a reset). This only bounds anything that bypasses the override.
     config.send_wait_timeout = 10;
     config.lru_purge_enable = true;
     config.open_fn = OnPortalSocketOpen;
@@ -1124,7 +1189,7 @@ void StartConfigPortal()
     }
 
     ESP_LOGI(kTag, "Wi-Fi backend active at %s", GetUiState().ap_url.c_str());
-    LogPortalHeartbeat("portal started");
+    RequestPortalHeartbeat(PortalDiagReason::kPortalStarted);
 }
 
 void HandleWifiEvent(int32_t event_id, void* event_data);
@@ -1790,6 +1855,14 @@ void HandleScanDoneEvent(void* event_data)
 
 void HandleWifiEvent(int32_t event_id, void* event_data)
 {
+    if (event_id == WIFI_EVENT_AP_STACONNECTED || event_id == WIFI_EVENT_AP_STADISCONNECTED) {
+        // The captive DNS task logs a heap snapshot for this within ~1 s. Not here: the event
+        // task's stack is only CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE (2304 B).
+        RequestPortalHeartbeat(event_id == WIFI_EVENT_AP_STACONNECTED ? PortalDiagReason::kApClientJoined
+                                                                      : PortalDiagReason::kApClientLeft);
+        return;
+    }
+
     if (event_id == WIFI_EVENT_SCAN_DONE) {
         HandleScanDoneEvent(event_data);
         return;

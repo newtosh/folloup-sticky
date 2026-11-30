@@ -1,7 +1,7 @@
 idf_component_register(
     SRCS "log_capture.cpp" "log_ring.c"
     INCLUDE_DIRS "include"
-    REQUIRES esp_http_server esp_timer log esp_rom esp_system esp_hw_support xtensa
+    REQUIRES esp_http_server esp_timer log esp_rom esp_system esp_hw_support xtensa portal_net
 )
 
 target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_17)

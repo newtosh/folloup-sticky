@@ -15,6 +15,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "log_ring.h"
+#include "portal_net.h"
 
 #include "esp_cpu.h"
 #include "esp_cpu_utils.h"
@@ -35,7 +36,7 @@ constexpr uint32_t kRingSize = 64 * 1024;  // PSRAM
 constexpr uint32_t kSlotCount = 4;          // Concurrent formatters (one per logging task at once)
 constexpr uint32_t kSlotSize = 384;         // PSRAM; longer lines are truncated in the capture only
 constexpr int32_t kLockTimeoutCycles = 50000;  // ~0.2 ms at 240 MHz; drop rather than wait longer
-constexpr size_t kChunk = 512;              // Stack buffer for streaming responses
+constexpr size_t kChunk = 512;              // Ring bytes copied per lock hold for /api/logs
 
 // The tail lives in RTC slow memory (CONFIG_ESP32S3_RTCDATA_IN_FAST_MEM is off), not DIRAM.
 RTC_NOINIT_ATTR lc_tail_t s_tail;
@@ -179,10 +180,67 @@ esp_err_t BeginText(httpd_req_t* req, const char* filename)
     return ESP_OK;
 }
 
+// /api/logs responses are assembled in one PSRAM buffer, [header][log bytes], and sent with a
+// Content-Length through httpd_resp_send, which goes out via the session's robust sender
+// (portal_net: MSS-sized non-blocking writes, bounded waits, reset on failure). Formatting
+// straight into PSRAM keeps both internal RAM and the 4 KB httpd stack out of it.
+constexpr size_t kHeaderMax = 768;
+
+size_t AppendF(char* buf, size_t at, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
+size_t AppendF(char* buf, size_t at, const char* fmt, ...)
+{
+    if (at >= kHeaderMax - 1) {
+        return at;
+    }
+    va_list args;
+    va_start(args, fmt);
+    const int n = std::vsnprintf(buf + at, kHeaderMax - at, fmt, args);
+    va_end(args);
+    if (n < 0) {
+        return at;
+    }
+    return (at + static_cast<size_t>(n) < kHeaderMax) ? at + n : kHeaderMax - 1;
+}
+
+size_t AppendHeap(char* buf, size_t at)
+{
+    at = AppendF(buf, at, "# heap: ");
+    if (at < kHeaderMax - 1) {
+        const int n = portal_net::FormatHeap(buf + at, kHeaderMax - at);
+        if (n > 0) {
+            at = (at + static_cast<size_t>(n) < kHeaderMax) ? at + n : kHeaderMax - 1;
+        }
+    }
+    return AppendF(buf, at, "\n");
+}
+
+// buf holds the header at [0, header_len) and the body at [kHeaderMax, kHeaderMax + body_len).
+esp_err_t SendAssembled(httpd_req_t* req, const char* what, char* buf, size_t header_len,
+                        size_t body_len)
+{
+    if (body_len > 0) {
+        std::memmove(buf + header_len, buf + kHeaderMax, body_len);
+    }
+    const esp_err_t err = httpd_resp_send(req, buf, static_cast<ssize_t>(header_len + body_len));
+    ESP_LOGI(kTag, "Served %s bytes=%u (header %u + log %u) send=%s", what,
+             static_cast<unsigned>(header_len + body_len), static_cast<unsigned>(header_len),
+             static_cast<unsigned>(body_len), esp_err_to_name(err));
+    return err == ESP_OK ? ESP_OK : ESP_FAIL;  // ESP_FAIL makes httpd close the socket
+}
+
+esp_err_t SendNoMemory(httpd_req_t* req, const char* what)
+{
+    static const char kNoMem[] =
+        "# folloup log: no PSRAM for a response buffer right now; retry, or use ?tail=4096\n";
+    const esp_err_t err = httpd_resp_send(req, kNoMem, sizeof(kNoMem) - 1);
+    ESP_LOGW(kTag, "Served %s without log data (PSRAM alloc failed) send=%s", what,
+             esp_err_to_name(err));
+    return err == ESP_OK ? ESP_OK : ESP_FAIL;
+}
+
 esp_err_t HandleLogs(httpd_req_t* req)
 {
     BeginText(req, "attachment; filename=\"folloup-log.txt\"");
-    char buf[kChunk];
 
     uint32_t pos = 0;
     uint32_t end = 0;
@@ -198,63 +256,75 @@ esp_err_t HandleLogs(httpd_req_t* req)
             pos = end - static_cast<uint32_t>(tail);
         }
     }
+    const uint32_t want = s_ring.buf != nullptr ? end - pos : 0;
 
-    int n = std::snprintf(buf, sizeof(buf),
-                          "# folloup log: boot_seq=%lu reset_reason=%s uptime_ms=%llu ring=%s "
-                          "ring_size=%lu written=%lu dropped=%lu\n",
-                          static_cast<unsigned long>(s_tail.boot_seq),
-                          ResetReasonName(s_reset_reason),
-                          static_cast<unsigned long long>(esp_timer_get_time() / 1000),
-                          s_ring.buf != nullptr ? "psram" : "none",
-                          static_cast<unsigned long>(s_ring.size),
-                          static_cast<unsigned long>(end),
-                          static_cast<unsigned long>(s_dropped.load()));
-    esp_err_t err = httpd_resp_send_chunk(req, buf, n);
-    if (s_ring.buf == nullptr && err == ESP_OK) {
-        static const char kNoRing[] = "# no PSRAM ring this boot; see /api/logs/previous for the RTC tail\n";
-        err = httpd_resp_send_chunk(req, kNoRing, sizeof(kNoRing) - 1);
+    char* buf = static_cast<char*>(
+        heap_caps_malloc(kHeaderMax + want, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (buf == nullptr) {
+        return SendNoMemory(req, "/api/logs");
     }
-    while (err == ESP_OK) {
+    // Snapshot the ring in small pieces so the log tee never waits long for the lock.
+    uint32_t got = 0;
+    while (got < want) {
         portENTER_CRITICAL(&s_lock);
-        const uint32_t got = lc_ring_read(&s_ring, &pos, end, buf, sizeof(buf));
+        const uint32_t n = lc_ring_read(&s_ring, &pos, end, buf + kHeaderMax + got,
+                                        (want - got < kChunk) ? want - got : kChunk);
         portEXIT_CRITICAL(&s_lock);
-        if (got == 0) {
+        if (n == 0) {
             break;
         }
-        err = httpd_resp_send_chunk(req, buf, got);
+        got += n;
     }
-    if (err == ESP_OK) {
-        err = httpd_resp_send_chunk(req, nullptr, 0);
+
+    size_t at = AppendF(buf, 0,
+                        "# folloup log: boot_seq=%lu reset_reason=%s uptime_ms=%llu ring=%s "
+                        "ring_size=%lu written=%lu dropped=%lu sending=%lu\n",
+                        static_cast<unsigned long>(s_tail.boot_seq),
+                        ResetReasonName(s_reset_reason),
+                        static_cast<unsigned long long>(esp_timer_get_time() / 1000),
+                        s_ring.buf != nullptr ? "psram" : "none",
+                        static_cast<unsigned long>(s_ring.size), static_cast<unsigned long>(end),
+                        static_cast<unsigned long>(s_dropped.load()),
+                        static_cast<unsigned long>(got));
+    at = AppendHeap(buf, at);
+    if (s_ring.buf == nullptr) {
+        at = AppendF(buf, at, "# no PSRAM ring this boot; see /api/logs/previous for the RTC tail\n");
+    } else if (got == 0) {
+        at = AppendF(buf, at, "# the ring is empty: nothing has been logged since boot\n");
     }
-    ESP_LOGI(kTag, "Served /api/logs bytes=%lu send=%s", static_cast<unsigned long>(end),
-             esp_err_to_name(err));
-    return err == ESP_OK ? ESP_OK : ESP_FAIL;  // ESP_FAIL makes httpd close the socket
+    const esp_err_t err = SendAssembled(req, "/api/logs", buf, at, got);
+    heap_caps_free(buf);
+    return err;
 }
 
 esp_err_t HandlePrevious(httpd_req_t* req)
 {
     BeginText(req, "attachment; filename=\"folloup-log-previous.txt\"");
-    char buf[kChunk];
-    int n = std::snprintf(buf, sizeof(buf),
-                          "# folloup previous boot: valid=%d previous_boot_seq=%lu this_boot_seq=%lu "
-                          "reset_reason=%s (why the previous boot ended) tail_bytes=%lu\n"
-                          "# RTC tail survives panic/WDT/software reset; not power loss, EN/reset button, "
-                          "or esptool hard-reset. [panic]/[abort] lines carry reason, PC and backtrace; the full register dump is not kept.\n",
-                          s_previous_valid ? 1 : 0, static_cast<unsigned long>(s_previous_seq),
-                          static_cast<unsigned long>(s_tail.boot_seq),
-                          ResetReasonName(s_reset_reason),
-                          static_cast<unsigned long>(s_previous_len));
-    esp_err_t err = httpd_resp_send_chunk(req, buf, n);
-    for (uint32_t off = 0; err == ESP_OK && off < s_previous_len; off += kChunk) {
-        const uint32_t len = (s_previous_len - off < kChunk) ? s_previous_len - off : kChunk;
-        err = httpd_resp_send_chunk(req, s_previous + off, len);
+    const uint32_t body_len = s_previous != nullptr ? s_previous_len : 0;
+    char* buf = static_cast<char*>(
+        heap_caps_malloc(kHeaderMax + body_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (buf == nullptr) {
+        return SendNoMemory(req, "/api/logs/previous");
     }
-    if (err == ESP_OK) {
-        err = httpd_resp_send_chunk(req, nullptr, 0);
+    if (body_len > 0) {
+        std::memcpy(buf + kHeaderMax, s_previous, body_len);
     }
-    ESP_LOGI(kTag, "Served /api/logs/previous bytes=%lu send=%s",
-             static_cast<unsigned long>(s_previous_len), esp_err_to_name(err));
-    return err == ESP_OK ? ESP_OK : ESP_FAIL;
+    size_t at = AppendF(buf, 0,
+                        "# folloup previous boot: valid=%d previous_boot_seq=%lu this_boot_seq=%lu "
+                        "reset_reason=%s (why the previous boot ended) tail_bytes=%lu\n"
+                        "# RTC tail survives panic/WDT/software reset; not power loss, EN/reset "
+                        "button, or esptool hard-reset. [panic]/[abort] lines carry reason, PC and "
+                        "backtrace; the full register dump is not kept.\n",
+                        s_previous_valid ? 1 : 0, static_cast<unsigned long>(s_previous_seq),
+                        static_cast<unsigned long>(s_tail.boot_seq),
+                        ResetReasonName(s_reset_reason), static_cast<unsigned long>(body_len));
+    if (body_len == 0) {
+        at = AppendF(buf, at,
+                     "# no previous-boot tail kept (power-on boot, or the tail failed its CRC)\n");
+    }
+    const esp_err_t err = SendAssembled(req, "/api/logs/previous", buf, at, body_len);
+    heap_caps_free(buf);
+    return err;
 }
 
 }  // namespace
@@ -262,6 +332,8 @@ esp_err_t HandlePrevious(httpd_req_t* req)
 void Install()
 {
     s_reset_reason = esp_reset_reason();
+    // Count failed heap allocations from here on (shown in /api/logs and the portal heartbeat).
+    portal_net::InstallAllocFailHook();
 
     const bool tail_valid = s_reset_reason != ESP_RST_POWERON && lc_tail_valid(&s_tail, Crc);
     uint32_t boot_seq = 1;
