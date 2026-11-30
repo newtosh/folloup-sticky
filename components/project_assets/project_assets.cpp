@@ -138,6 +138,10 @@ const EmbeddedImageAsset* GetIcon(EmbeddedIconId id)
             return &epaper_icons::kWifi4;
         case EmbeddedIconId::kWifiConfig:
             return &epaper_icons::kWifiConfig;
+        case EmbeddedIconId::kSpeaker:
+            return &epaper_icons::kSpeaker;
+        case EmbeddedIconId::kSpeakerMuted:
+            return &epaper_icons::kSpeakerMuted;
         default:
             return nullptr;
     }

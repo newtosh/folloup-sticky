@@ -241,6 +241,14 @@
     {
       "path": "assets/icons/wifi_config.png",
       "symbol": "kWifiConfig"
+    },
+    {
+      "path": "assets/icons/speaker.png",
+      "symbol": "kSpeaker"
+    },
+    {
+      "path": "assets/icons/speaker-muted.png",
+      "symbol": "kSpeakerMuted"
     }
   ],
   "footer_icons": [],

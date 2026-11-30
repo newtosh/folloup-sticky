@@ -25,8 +25,6 @@ struct FooterButtonState {
     bool visible = false;
     bool selected = false;
     const EmbeddedImageAsset* icon = nullptr;
-    // Draw a diagonal slash across the icon (used for the muted state of the Mute button).
-    bool slashed = false;
 };
 
 struct FooterMicState {

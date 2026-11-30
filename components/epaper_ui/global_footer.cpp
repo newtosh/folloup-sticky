@@ -16,10 +16,9 @@ constexpr int kColumnGap = design::spacing::k16;
 constexpr int kButtonGap = design::spacing::k8;
 constexpr int kTouchHitSlopX = design::spacing::k4;
 constexpr int kTouchHitSlopY = design::spacing::k12;
-// Settings, Wifi, Time, Folder, Sticky, Home, Mute. The fixed left column is sized for six
+// Visual order left -> right: Home, Settings, Time, Folder, Sticky, Wifi, Mute. The fixed left column is sized for six
 // buttons; no screen shows more than six at once (Folder is never shown with Mute).
 constexpr size_t kMaxFooterButtons = 7;
-constexpr int kSlashThickness = 3;
 
 struct VisibleFooterButton {
     GlobalFooterItemId item = GlobalFooterItemId::kNone;
@@ -48,12 +47,12 @@ std::array<const FooterButtonState*, kMaxFooterButtons> VisibleButtons(const Glo
 {
     std::array<const FooterButtonState*, kMaxFooterButtons> buttons = {};
     std::array<VisibleFooterButton, kMaxFooterButtons> mapped = {{
+        {.item = GlobalFooterItemId::kHome, .state = &state.home},
         {.item = GlobalFooterItemId::kSettings, .state = &state.settings},
-        {.item = GlobalFooterItemId::kWifi, .state = &state.wifi},
         {.item = GlobalFooterItemId::kTime, .state = &state.time},
         {.item = GlobalFooterItemId::kFolder, .state = &state.folder},
         {.item = GlobalFooterItemId::kSticky, .state = &state.sticky},
-        {.item = GlobalFooterItemId::kHome, .state = &state.home},
+        {.item = GlobalFooterItemId::kWifi, .state = &state.wifi},
         {.item = GlobalFooterItemId::kMute, .state = &state.mute},
     }};
     int count = 0;
@@ -76,12 +75,12 @@ std::array<VisibleFooterButton, kMaxFooterButtons> VisibleFooterButtons(const Gl
     std::array<VisibleFooterButton, kMaxFooterButtons> buttons = {};
     int count = 0;
     const VisibleFooterButton candidates[] = {
+        {.item = GlobalFooterItemId::kHome, .state = &state.home},
         {.item = GlobalFooterItemId::kSettings, .state = &state.settings},
-        {.item = GlobalFooterItemId::kWifi, .state = &state.wifi},
         {.item = GlobalFooterItemId::kTime, .state = &state.time},
         {.item = GlobalFooterItemId::kFolder, .state = &state.folder},
         {.item = GlobalFooterItemId::kSticky, .state = &state.sticky},
-        {.item = GlobalFooterItemId::kHome, .state = &state.home},
+        {.item = GlobalFooterItemId::kWifi, .state = &state.wifi},
         {.item = GlobalFooterItemId::kMute, .state = &state.mute},
     };
 
@@ -96,41 +95,6 @@ std::array<VisibleFooterButton, kMaxFooterButtons> VisibleFooterButtons(const Gl
         *count_out = count;
     }
     return buttons;
-}
-
-// Diagonal slash (top-right to bottom-left) across the icon slot of a footer button. Unselected
-// buttons get a white halo first so the slash reads as a stroke over the outlined icon, matching
-// DrawButtonIcon's outline treatment; selected buttons draw it white on the black fill.
-void DrawFooterSlash(uint8_t* framebuffer,
-                     int raw_width,
-                     int raw_height,
-                     int portrait_width,
-                     int portrait_height,
-                     int button_x,
-                     int button_y,
-                     bool selected,
-                     const ButtonIconStyle& style)
-{
-    const int size = std::max(0, style.size);
-    const int icon = std::min(size, std::max(0, style.icon_size));
-    const int x0 = button_x + (size - icon) / 2;
-    const int y0 = button_y + (size - icon) / 2;
-    const auto stroke = [&](int half_width, bool black) {
-        for (int i = 0; i < icon; ++i) {
-            const int cx = x0 + (icon - 1 - i);
-            const int cy = y0 + i;
-            for (int d = -half_width; d <= half_width; ++d) {
-                DrawPortraitPixel(framebuffer, raw_width, raw_height, portrait_width,
-                                  portrait_height, cx + d, cy, black);
-            }
-        }
-    };
-    if (selected) {
-        stroke(kSlashThickness / 2, false);
-        return;
-    }
-    stroke((kSlashThickness / 2) + style.stroke_thickness, false);
-    stroke(kSlashThickness / 2, true);
 }
 
 LayoutGrid BuildGrid(int portrait_width, int portrait_height)
@@ -294,12 +258,12 @@ bool HitTestGlobalFooterItem(int portrait_width,
     }
 
     constexpr GlobalFooterItemId kItems[] = {
+        GlobalFooterItemId::kHome,
         GlobalFooterItemId::kSettings,
-        GlobalFooterItemId::kWifi,
         GlobalFooterItemId::kTime,
         GlobalFooterItemId::kFolder,
         GlobalFooterItemId::kSticky,
-        GlobalFooterItemId::kHome,
+        GlobalFooterItemId::kWifi,
         GlobalFooterItemId::kMute,
         GlobalFooterItemId::kMic,
     };
@@ -352,17 +316,6 @@ void DrawGlobalFooter(uint8_t* framebuffer,
                        button_cell.y + std::max(0, (button_cell.height - button_style.size) / 2),
                        {.asset = ResolveButtonIcon(*button), .selected = button->selected},
                        button_style);
-        if (button->slashed) {
-            DrawFooterSlash(framebuffer,
-                            raw_width,
-                            raw_height,
-                            portrait_width,
-                            portrait_height,
-                            cursor_x,
-                            button_cell.y + std::max(0, (button_cell.height - button_style.size) / 2),
-                            button->selected,
-                            button_style);
-        }
         cursor_x += design::global_footer::kButtonSize + kButtonGap;
     }
 

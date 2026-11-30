@@ -35,8 +35,11 @@ const EmbeddedImageAsset* FooterIcon(FooterFocusItem item)
         case FooterFocusItem::kSticky:
             return project_assets::GetIcon(EmbeddedIconId::kSticky);
         case FooterFocusItem::kMute:
-            // Reuses the existing audio waveform icon; the muted state adds a slash at draw time.
-            return project_assets::GetIcon(EmbeddedIconId::kAudio);
+            // Speaker with sound waves (audible) / speaker with an X (muted): Lucide "volume-2" and
+            // "volume-x", ISC License, https://lucide.dev -- see NOTICE and
+            // scripts/render_lucide_icons.py.
+            return project_assets::GetIcon(feedback_service::IsMuted() ? EmbeddedIconId::kSpeakerMuted
+                                                                       : EmbeddedIconId::kSpeaker);
         case FooterFocusItem::kMic:
         case FooterFocusItem::kNone:
         default:
@@ -162,7 +165,6 @@ epaper_ui::GlobalFooterState BuildState()
 
     state.mute.visible = layout.show_mute;
     state.mute.icon = FooterIcon(FooterFocusItem::kMute);
-    state.mute.slashed = feedback_service::IsMuted();
 
     state.mic.visible = layout.show_mic;
     state.mic.idle_icon = project_assets::GetIcon(EmbeddedIconId::kMicOff);

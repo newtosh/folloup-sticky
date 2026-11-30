@@ -167,9 +167,10 @@ footer_runtime::LayoutState FooterLayoutForScreen(display_service::ScreenId scre
     // Home button is always visible, including on the home screen itself (tapping it
     // there does a full-screen refresh via HandleFooterActivate -> ShowHomeScreen(kFull)).
     layout.show_home = true;
-    // Sticky button sits left of Home; it opens the follow-up sticky-note overlay from any page.
+    // Footer order left -> right: Home, Settings, Time, Sticky, Wifi, Mute (global_footer.cpp).
+    // Sticky opens the follow-up sticky-note overlay from any page.
     layout.show_sticky = true;
-    // Mute toggle sits right of Home on the dashboard only (the other pages' navigation models
+    // Mute toggle sits right of Wifi on the dashboard only (the other pages' navigation models
     // have no Mute slot).
     layout.show_mute = screen == display_service::ScreenId::kHome;
     layout.show_mic = true;
