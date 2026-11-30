@@ -1342,6 +1342,52 @@ void EnterAccessPointModeNow()
     Notify(State::kAccessPointMode, GetUiState().ap_ssid);
 }
 
+// Automatic reconnect while the soft-AP is up. The station is already idle (this runs after
+// STA_DISCONNECTED, including the one the connect timeout raises), so there is no need for the
+// full esp_wifi_stop()/start() cycle StartStationAttempt does -- that cycle drops the AP and
+// every phone on the portal with it, once per attempt. Returns false to fall back to the full
+// cycle when the radio isn't in AP+STA mode or the driver rejects the in-place path.
+bool ReconnectStationInPlace(const Credentials& credentials)
+{
+    wifi_mode_t current_mode = WIFI_MODE_NULL;
+    if (esp_wifi_get_mode(&current_mode) != ESP_OK || current_mode != WIFI_MODE_APSTA) {
+        return false;
+    }
+
+    CheckOrAbort(esp_timer_stop(s_connect_timer), "esp_timer_stop");
+    wifi_config_t station_config = {};
+    ConfigureStationConfig(credentials, &station_config);
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &station_config);
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "In-place reconnect: set_config failed (%s); restarting Wi-Fi instead",
+                 esp_err_to_name(err));
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        s_connect_timer_active = true;
+        s_reconnecting = false;
+        s_connected = false;
+        s_active_credentials = credentials;
+        s_current_ssid = credentials.ssid;
+        s_ip_address.clear();
+        s_rssi = 0;
+    }
+    err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "In-place reconnect: esp_wifi_connect failed (%s); restarting Wi-Fi instead",
+                 esp_err_to_name(err));
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        s_connect_timer_active = false;
+        return false;
+    }
+    ESP_ERROR_CHECK(esp_timer_start_once(s_connect_timer, kConnectTimeoutSec * 1000000ULL));
+    ESP_LOGI(kTag, "Wi-Fi reconnect in place (AP+STA): AP and portal stay up, ssid=%s",
+             credentials.ssid.c_str());
+    Notify(State::kConnecting, credentials.ssid);
+    return true;
+}
+
 void StartStationAttempt(bool allow_ap_fallback)
 {
     ResolveInFlightScan(ESP_ERR_INVALID_STATE);
@@ -1355,12 +1401,18 @@ void StartStationAttempt(bool allow_ap_fallback)
 
     Credentials credentials;
     bool access_point_mode = false;
+    bool reconnect_requested = false;
     std::string ap_ssid;
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
         credentials = ResolveStationCredentialsLocked();
         access_point_mode = s_access_point_mode;
+        reconnect_requested = s_reconnecting;
         ap_ssid = s_ap_ssid;
+    }
+    if (credentials.valid() && access_point_mode && reconnect_requested &&
+        ReconnectStationInPlace(credentials)) {
+        return;
     }
     if (!credentials.valid()) {
         if (allow_ap_fallback) {
