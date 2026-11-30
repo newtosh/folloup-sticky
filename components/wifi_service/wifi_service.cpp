@@ -726,32 +726,39 @@ void CaptiveDnsTask(void*)
         }
 
         memcpy(tx, rx, question_end);  // reuse the request header + question
-        tx[2] = 0x81;                  // QR=1, opcode=0, RD=1
-        tx[3] = 0x80;                  // RA=1, RCODE=0
+        const uint16_t qtype = static_cast<uint16_t>((rx[question_end - 4] << 8) |
+                                                     rx[question_end - 3]);
+        const bool answer_a = qtype == 1 /* A */ || qtype == 255 /* ANY */;
+        tx[2] = 0x81;  // QR=1, opcode=0, RD=1
+        tx[3] = 0x80;  // RA=1, RCODE=0 (NOERROR)
+        tx[4] = 0x00;
+        tx[5] = 0x01;  // QDCOUNT = 1 (only the first question is echoed)
         tx[6] = 0x00;
-        tx[7] = 0x01;  // ANCOUNT = 1
+        tx[7] = answer_a ? 0x01 : 0x00;  // ANCOUNT: AAAA/HTTPS/etc. get NODATA, not an A record
         tx[8] = 0x00;
         tx[9] = 0x00;  // NSCOUNT = 0
         tx[10] = 0x00;
         tx[11] = 0x00;  // ARCOUNT = 0
 
         int p = question_end;
-        tx[p++] = 0xC0;  // NAME = pointer...
-        tx[p++] = 0x0C;  // ...to offset 12 (the question name)
-        tx[p++] = 0x00;
-        tx[p++] = 0x01;  // TYPE A
-        tx[p++] = 0x00;
-        tx[p++] = 0x01;  // CLASS IN
-        tx[p++] = 0x00;
-        tx[p++] = 0x00;
-        tx[p++] = 0x00;
-        tx[p++] = 0x3C;  // TTL = 60s
-        tx[p++] = 0x00;
-        tx[p++] = 0x04;  // RDLENGTH = 4
-        tx[p++] = 192;
-        tx[p++] = 168;
-        tx[p++] = 4;
-        tx[p++] = 1;  // RDATA = 192.168.4.1
+        if (answer_a) {
+            tx[p++] = 0xC0;  // NAME = pointer...
+            tx[p++] = 0x0C;  // ...to offset 12 (the question name)
+            tx[p++] = 0x00;
+            tx[p++] = 0x01;  // TYPE A
+            tx[p++] = 0x00;
+            tx[p++] = 0x01;  // CLASS IN
+            tx[p++] = 0x00;
+            tx[p++] = 0x00;
+            tx[p++] = 0x00;
+            tx[p++] = 0x3C;  // TTL = 60s
+            tx[p++] = 0x00;
+            tx[p++] = 0x04;  // RDLENGTH = 4
+            tx[p++] = 192;
+            tx[p++] = 168;
+            tx[p++] = 4;
+            tx[p++] = 1;  // RDATA = 192.168.4.1
+        }
 
         sendto(s_dns_socket, tx, p, 0, reinterpret_cast<sockaddr*>(&client), client_len);
     }
@@ -815,7 +822,11 @@ esp_err_t HandleCaptivePortalRedirect(httpd_req_t* request, httpd_err_code_t)
     httpd_resp_set_hdr(request, "Connection", "close");
     const esp_err_t err = httpd_resp_send(request, "", 0);
     LogPortalRequest(request, 302, 0, err);
-    httpd_sess_trigger_close(request->handle, httpd_req_to_sockfd(request));
+    // Only queue the close after a successful send. On failure httpd deletes the session itself
+    // straight away, and a queued close could then hit a new connection reusing that slot.
+    if (err == ESP_OK) {
+        httpd_sess_trigger_close(request->handle, httpd_req_to_sockfd(request));
+    }
     return err;
 }
 
