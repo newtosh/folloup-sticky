@@ -138,6 +138,9 @@ bool IsDnsFailure(const LastFailure& failure);
 // True when TLS setup failed for lack of memory (mbedtls_ssl_setup -0x7F00).
 bool IsTlsMemoryFailure(const LastFailure& failure);
 void SetNetworkState(bool connected, bool access_point_mode);
+// Take the inbound TLS record buffer from the large internal hole before Wi-Fi
+// association splits it. Safe to call once; later calls do nothing.
+void ReserveTlsRecordBuffer();
 void RegisterPortalRoutes(httpd_handle_t server);
 
 const char* ApiKeySourceName(ApiKeySource source);

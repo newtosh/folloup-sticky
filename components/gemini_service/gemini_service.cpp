@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -132,7 +133,15 @@ bool s_access_point_mode = false;
 bool s_request_in_flight = false;
 int64_t s_auth_backoff_until_us = 0;
 bool s_logged_ap_defer = false;
+bool s_auto_auth_waiting = false;
 esp_timer_handle_t s_auth_backoff_timer = nullptr;
+// mbedtls ssl_setup inbound buffer with this build's CBC + SHA-384 overhead:
+// 13 + 16384 + (16 IV + 48 MAC + 256 CBC padding) = 16717. Rounded up so a
+// SHA/header difference still fits. Taken from the ~23 KB hole before a BA
+// session can split it.
+constexpr size_t kTlsRecordBytes = 16912;
+uint8_t* s_tls_record = nullptr;
+std::atomic<bool> s_tls_record_in_use{false};
 bool s_auth_checked = false;
 bool s_authenticated = false;
 uint32_t s_auth_generation = 0;
@@ -436,6 +445,26 @@ void LogTlsHeap(const char* when)
     ESP_LOGI(kTag, "%s: internal_free=%u largest=%u", when, internal_free, largest);
 }
 
+bool TlsRecordAvailable()
+{
+    return s_tls_record != nullptr && !s_tls_record_in_use.load();
+}
+
+bool InternalHoleFitsRecord()
+{
+    return heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >=
+           kTlsRecordBytes;
+}
+
+void MbedtlsFree(void* ptr)
+{
+    if (ptr != nullptr && ptr == s_tls_record) {
+        s_tls_record_in_use.store(false);
+        return;
+    }
+    heap_caps_free(ptr);
+}
+
 // Record buffers (the ~16.7 KB inbound one) stay in internal RAM. RSA bignum
 // tables during bundle verify are smaller than that and were failing with
 // MPI_ALLOC_FAILED once the record buffer split the largest internal hole, so
@@ -448,7 +477,20 @@ void* MbedtlsCalloc(size_t count, size_t size)
     const size_t bytes = count * size;
     constexpr size_t kInternalRecordMin = 12 * 1024;
     if (bytes >= kInternalRecordMin) {
-        return heap_caps_calloc(count, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        LogTlsHeap("Before ssl_setup alloc");
+        ESP_LOGI(kTag, "ssl_setup alloc request=%u reserve=%u",
+                 static_cast<unsigned>(bytes),
+                 static_cast<unsigned>(s_tls_record != nullptr ? kTlsRecordBytes : 0));
+        if (s_tls_record != nullptr && bytes <= kTlsRecordBytes &&
+            !s_tls_record_in_use.exchange(true)) {
+            std::memset(s_tls_record, 0, bytes);
+            LogTlsHeap("After ssl_setup alloc (reserved)");
+            return s_tls_record;
+        }
+        void* memory = heap_caps_calloc(count, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        LogTlsHeap(memory != nullptr ? "After ssl_setup alloc (heap)"
+                                     : "After ssl_setup alloc failed");
+        return memory;
     }
     void* memory = heap_caps_calloc(count, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (memory == nullptr) {
@@ -461,7 +503,7 @@ void InstallMbedtlsAllocator()
 {
     static std::once_flag once;
     std::call_once(once, [] {
-        mbedtls_platform_set_calloc_free(&MbedtlsCalloc, &heap_caps_free);
+        mbedtls_platform_set_calloc_free(&MbedtlsCalloc, &MbedtlsFree);
     });
 }
 
@@ -535,11 +577,13 @@ AuthResult Authenticate(const std::string& api_key, const std::string& model_nam
     return result;
 }
 
+void ArmAuthDelay(int64_t delay_us, const char* why);
 void ArmAuthLinkDropBackoff();
 
 void CompleteAuthentication(uint32_t generation, const AuthResult& result)
 {
     bool stale_result = false;
+    bool alloc_failed = false;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         if (generation != s_auth_generation) {
@@ -547,16 +591,28 @@ void CompleteAuthentication(uint32_t generation, const AuthResult& result)
         }
         if (!stale_result) {
             s_request_in_flight = false;
-            s_auth_checked = true;
             s_last_http_status = result.http_status;
 
-            if (!result.success) {
+            alloc_failed =
+                result.error_message.find("-0x7F00") != std::string::npos ||
+                result.error_message.find("SSL_ALLOC_FAILED") != std::string::npos ||
+                result.error_code == "SSL_ALLOC_FAILED";
+            if (!result.success && alloc_failed) {
+                // Keep retrying quietly. A hard error here is what the device
+                // showed when the record buffer no longer fit.
+                s_authenticated = false;
+                s_auth_checked = false;
+                s_last_status_message = "Waiting for memory";
+                ClearLastErrorLocked();
+            } else if (!result.success) {
+                s_auth_checked = true;
                 s_authenticated = false;
                 s_last_status_message = "Authentication failed";
                 s_last_model_resource_name.clear();
                 s_last_model_display_name.clear();
                 SetLastErrorLocked(result.error_code.c_str(), result.error_message.c_str());
             } else {
+                s_auth_checked = true;
                 s_authenticated = true;
                 s_last_model_resource_name = result.model_resource_name;
                 s_last_model_display_name = result.model_display_name;
@@ -566,6 +622,10 @@ void CompleteAuthentication(uint32_t generation, const AuthResult& result)
                 ClearLastErrorLocked();
             }
         }
+    }
+    if (!stale_result && alloc_failed) {
+        LogTlsHeap("Auth alloc failed");
+        ArmAuthDelay(5LL * 1000 * 1000, "ssl_setup alloc");
     }
 
     if (stale_result) {
@@ -623,26 +683,52 @@ void AuthenticationTask(void* arg)
     vTaskDelete(nullptr);
 }
 
-void MaybeBeginAuthentication()
+void ArmAuthDelay(int64_t delay_us, const char* why);
+
+void TryAutoAuthentication()
 {
-    bool should_start = false;
+    bool ready = false;
     bool defer_ap = false;
-    bool defer_backoff = false;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        const bool ready = ShouldStartAuthenticationLocked();
+        ready = ShouldStartAuthenticationLocked();
+        defer_ap = ready && s_access_point_mode;
+        s_auth_backoff_until_us = 0;
+    }
+    if (!ready) {
+        return;
+    }
+    if (defer_ap) {
+        ESP_LOGI(kTag, "Deferring Gemini authentication until the soft-AP is off");
+        return;
+    }
+    if (!TlsRecordAvailable() && !InternalHoleFitsRecord()) {
+        LogTlsHeap("Auth delayed, largest below record buffer");
+        ArmAuthDelay(5LL * 1000 * 1000, "record buffer");
+        return;
+    }
+    LogTlsHeap("Auth start");
+    (void)BeginAuthentication();
+}
+
+void MaybeBeginAuthentication()
+{
+    bool ready = false;
+    bool defer_ap = false;
+    bool already = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        ready = ShouldStartAuthenticationLocked();
         const bool backoff = s_auth_backoff_until_us != 0 &&
                              esp_timer_get_time() < s_auth_backoff_until_us;
-        if (ready && s_access_point_mode) {
-            defer_ap = true;
-        } else if (ready && backoff) {
-            defer_backoff = true;
-        } else {
-            should_start = ready;
-        }
+        defer_ap = ready && s_access_point_mode;
+        already = ready && (backoff || s_auto_auth_waiting);
         if (!s_access_point_mode) {
             s_logged_ap_defer = false;
         }
+    }
+    if (!ready) {
+        return;
     }
     if (defer_ap) {
         if (!s_logged_ap_defer) {
@@ -651,27 +737,30 @@ void MaybeBeginAuthentication()
         }
         return;
     }
-    if (defer_backoff) {
-        ESP_LOGI(kTag, "Deferring Gemini authentication; link-drop backoff");
+    if (already) {
         return;
     }
-    if (should_start) {
-        (void)BeginAuthentication();
-    }
+    // DHCP has finished by GOT_IP. Give NTP and the BA sessions a few seconds
+    // before the handshake instead of starting on the IP event itself.
+    ArmAuthDelay(4LL * 1000 * 1000, "link settle");
 }
 
 void OnAuthBackoffElapsed(void*)
 {
-    ESP_LOGI(kTag, "Gemini auth backoff elapsed");
-    MaybeBeginAuthentication();
-}
-
-void ArmAuthLinkDropBackoff()
-{
-    constexpr int64_t kBackoffUs = 30LL * 1000 * 1000;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        s_auth_backoff_until_us = esp_timer_get_time() + kBackoffUs;
+        s_auto_auth_waiting = false;
+    }
+    ESP_LOGI(kTag, "Gemini auth wait elapsed");
+    TryAutoAuthentication();
+}
+
+void ArmAuthDelay(int64_t delay_us, const char* why)
+{
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_auto_auth_waiting = true;
+        s_auth_backoff_until_us = esp_timer_get_time() + delay_us;
     }
     if (s_auth_backoff_timer == nullptr) {
         esp_timer_create_args_t args = {
@@ -687,9 +776,17 @@ void ArmAuthLinkDropBackoff()
         }
     }
     esp_timer_stop(s_auth_backoff_timer);
-    if (esp_timer_start_once(s_auth_backoff_timer, static_cast<uint64_t>(kBackoffUs)) != ESP_OK) {
+    if (esp_timer_start_once(s_auth_backoff_timer, static_cast<uint64_t>(delay_us)) != ESP_OK) {
         ESP_LOGW(kTag, "Could not start the Gemini auth backoff timer");
+        return;
     }
+    ESP_LOGI(kTag, "Deferring Gemini authentication %d s (%s)",
+             static_cast<int>(delay_us / (1000 * 1000)), why != nullptr ? why : "");
+}
+
+void ArmAuthLinkDropBackoff()
+{
+    ArmAuthDelay(30LL * 1000 * 1000, "link drop");
 }
 
 std::string ReadRequestBody(httpd_req_t* request)
@@ -1274,6 +1371,25 @@ uint32_t ResolveUploadChunkCount(const recording_service::RecordedClip& clip)
 
 }  // namespace
 
+void ReserveTlsRecordBuffer()
+{
+    if (s_tls_record != nullptr) {
+        return;
+    }
+    LogTlsHeap("Before TLS record reserve");
+    s_tls_record = static_cast<uint8_t*>(
+        heap_caps_malloc(kTlsRecordBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (s_tls_record == nullptr) {
+        ESP_LOGW(kTag, "TLS record reserve failed (%u bytes)",
+                 static_cast<unsigned>(kTlsRecordBytes));
+    } else {
+        std::memset(s_tls_record, 0, kTlsRecordBytes);
+        ESP_LOGI(kTag, "Reserved %u-byte TLS record buffer",
+                 static_cast<unsigned>(kTlsRecordBytes));
+    }
+    LogTlsHeap("After TLS record reserve");
+}
+
 esp_err_t Init()
 {
     InstallMbedtlsAllocator();
@@ -1669,6 +1785,11 @@ TranscriptionResult Transcribe(const recording_service::RecordedClip& clip)
 
 bool BeginAuthentication()
 {
+    if (!TlsRecordAvailable() && !InternalHoleFitsRecord()) {
+        LogTlsHeap("Auth not started, largest below record buffer");
+        ArmAuthDelay(5LL * 1000 * 1000, "record buffer");
+        return false;
+    }
     std::string api_key;
     std::string model_name;
     ApiKeySource api_key_source = ApiKeySource::kNone;

@@ -271,6 +271,15 @@ bool StationAssociated()
     return esp_wifi_sta_get_ap_info(&info) == ESP_OK;
 }
 
+void LogInternalHeap(const char* when)
+{
+    const unsigned internal_free = static_cast<unsigned>(
+        heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    const unsigned largest = static_cast<unsigned>(
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    ESP_LOGI(kTag, "%s: internal_free=%u largest=%u", when, internal_free, largest);
+}
+
 void LogWifiTransition(const char* reason, wifi_mode_t before, bool sta_before)
 {
     wifi_mode_t after = WIFI_MODE_NULL;
@@ -2571,6 +2580,11 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
         return;
     }
 
+    if (event_id == WIFI_EVENT_STA_CONNECTED) {
+        LogInternalHeap("STA associated");
+        return;
+    }
+
     if (event_id == WIFI_EVENT_SCAN_DONE) {
         HandleScanDoneEvent(event_data);
         return;
@@ -2701,9 +2715,11 @@ void HandleIpEvent(int32_t event_id, void* event_data)
             KnownNetworkListMarkConnected(KnownList(), s_active_credentials.ssid.c_str());
         }
     }
+    LogInternalHeap("GOT_IP before known-list save");
     if (KnownList() != nullptr) {
         (void)PersistKnownList();
     }
+    LogInternalHeap("GOT_IP after known-list save");
 
     if (persist_credentials) {
         if (!SaveCredentials(credentials_to_persist.ssid, credentials_to_persist.password)) {

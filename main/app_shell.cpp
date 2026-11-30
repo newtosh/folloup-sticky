@@ -2143,6 +2143,9 @@ void Run()
                  esp_err_to_name(initial_err));
     }
     s_startup_complete.store(true, std::memory_order_relaxed);
+    // Wi-Fi is up but not associated yet, so the large internal hole still
+    // exists. Take the TLS record buffer before a BA session splits it.
+    gemini_service::ReserveTlsRecordBuffer();
     LogBootHeap("startup complete");
     s_boot_internal_free.store(
         static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
