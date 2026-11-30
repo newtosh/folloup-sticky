@@ -71,3 +71,8 @@ CONFIG_LWIP_MAX_SOCKETS=16
 # heap at the cost of some Wi-Fi throughput. Delete sdkconfig after editing this file.
 CONFIG_ESP_WIFI_IRAM_OPT=n
 CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+
+# Portal TCP send peak: every connection that is sending holds up to TCP_SND_BUF of
+# internal-RAM pbufs (plus the Wi-Fi driver's DMA copies of in-flight frames). 2 x MSS halves
+# that per connection. Costs upload throughput on high-latency links (e.g. Gemini uploads).
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=2880

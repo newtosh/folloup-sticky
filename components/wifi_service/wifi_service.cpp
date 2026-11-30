@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -11,12 +12,14 @@
 #include <utility>
 #include <vector>
 
+#include "captive_dns.h"
 #include "cJSON.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_rom_crc.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "followup_task_config.h"
@@ -63,12 +66,20 @@ constexpr const char* kPortalIndexCssUri = "/index.css";
 // Captive-portal frontend, embedded from components/wifi_service/portal/ (built by the Vite app in
 // //webserver; run `npm run build` there and copy dist/* into portal/). EMBED_FILES generates the
 // _binary_<basename>_{start,end} symbols; the asm labels bind these declarations to them.
-extern const uint8_t kIndexHtmlStart[] asm("_binary_index_html_start");
-extern const uint8_t kIndexHtmlEnd[] asm("_binary_index_html_end");
+// portal_page.html is index.html with index.css and index.js inlined (portal/build_assets.py),
+// so a page load is one request. *.gz are gzip -9 copies of the same bytes.
+extern const uint8_t kPortalPageStart[] asm("_binary_portal_page_html_start");
+extern const uint8_t kPortalPageEnd[] asm("_binary_portal_page_html_end");
+extern const uint8_t kPortalPageGzStart[] asm("_binary_portal_page_html_gz_start");
+extern const uint8_t kPortalPageGzEnd[] asm("_binary_portal_page_html_gz_end");
 extern const uint8_t kIndexJsStart[] asm("_binary_index_js_start");
 extern const uint8_t kIndexJsEnd[] asm("_binary_index_js_end");
+extern const uint8_t kIndexJsGzStart[] asm("_binary_index_js_gz_start");
+extern const uint8_t kIndexJsGzEnd[] asm("_binary_index_js_gz_end");
 extern const uint8_t kIndexCssStart[] asm("_binary_index_css_start");
 extern const uint8_t kIndexCssEnd[] asm("_binary_index_css_end");
+extern const uint8_t kIndexCssGzStart[] asm("_binary_index_css_gz_start");
+extern const uint8_t kIndexCssGzEnd[] asm("_binary_index_css_gz_end");
 
 enum class TransitionRequest : uint8_t {
     kStart,
@@ -511,7 +522,8 @@ std::string JsonString(cJSON* root)
     return json;
 }
 
-void LogPortalRequest(httpd_req_t* request, int status, size_t bytes, esp_err_t err);
+void LogPortalRequest(httpd_req_t* request, int status, size_t bytes, esp_err_t err,
+                      const char* note = "");
 
 esp_err_t SendJsonResponse(httpd_req_t* request, int status_code, cJSON* root)
 {
@@ -637,17 +649,18 @@ void LogPortalHeartbeat(const char* reason)
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
 }
 
-void LogPortalRequest(httpd_req_t* request, int status, size_t bytes, esp_err_t err)
+void LogPortalRequest(httpd_req_t* request, int status, size_t bytes, esp_err_t err,
+                      const char* note)
 {
     const uint32_t n = s_diag_http_requests.fetch_add(1) + 1;
     char host[64] = {};
     if (httpd_req_get_hdr_value_str(request, "Host", host, sizeof(host)) != ESP_OK) {
         std::snprintf(host, sizeof(host), "-");
     }
-    ESP_LOGI(kTag, "HTTP #%lu fd=%d %s %s host=%s -> %d bytes=%u send=%s",
+    ESP_LOGI(kTag, "HTTP #%lu fd=%d %s %s host=%s -> %d bytes=%u send=%s %s",
              static_cast<unsigned long>(n), httpd_req_to_sockfd(request),
              http_method_str(static_cast<http_method>(request->method)), request->uri, host,
-             status, static_cast<unsigned>(bytes), esp_err_to_name(err));
+             status, static_cast<unsigned>(bytes), esp_err_to_name(err), note);
 }
 
 esp_err_t OnPortalSocketOpen(httpd_handle_t, int sockfd)
@@ -694,73 +707,27 @@ void CaptiveDnsTask(void*)
             continue;  // recv timeout (SO_RCVTIMEO) or a malformed/too-short query
         }
 
-        // Walk the first question's QNAME so we know where to append the answer record.
-        int question_end = 12;
-        while (question_end < len && rx[question_end] != 0) {
-            question_end += rx[question_end] + 1;
-        }
-        question_end += 1 + 4;  // terminating zero label + QTYPE + QCLASS
-        if (question_end > len || question_end + 16 > static_cast<int>(sizeof(tx))) {
+        static constexpr uint8_t kPortalIp[4] = {192, 168, 4, 1};
+        const captive_dns::Result reply =
+            captive_dns::BuildResponse(rx, len, tx, sizeof(tx), kPortalIp);
+        if (reply.verdict == captive_dns::Verdict::kDrop) {
             continue;
         }
 
         const uint32_t query_number = s_diag_dns_queries.fetch_add(1) + 1;
         if (query_number <= kDiagLogFirstDnsQueries || query_number % 50 == 0) {
-            char qname[96] = {};
-            size_t out = 0;
-            for (int i = 12; i < question_end - 5 && rx[i] != 0 && out + 1 < sizeof(qname);) {
-                const int label = rx[i++];
-                for (int j = 0; j < label && i < len && out + 1 < sizeof(qname); ++j) {
-                    qname[out++] = static_cast<char>(rx[i++]);
-                }
-                if (out + 1 < sizeof(qname)) {
-                    qname[out++] = '.';
-                }
-            }
             char from[16] = {};
             inet_ntoa_r(client.sin_addr, from, sizeof(from));
-            ESP_LOGI(kTag, "DNS #%lu from %s qtype=%u %s -> 192.168.4.1",
+            ESP_LOGI(kTag, "DNS #%lu from %s qtype=%u %.96s -> %s",
                      static_cast<unsigned long>(query_number), from,
-                     static_cast<unsigned>((rx[question_end - 4] << 8) | rx[question_end - 3]),
-                     qname);
+                     static_cast<unsigned>(reply.qtype), reply.name,
+                     reply.verdict == captive_dns::Verdict::kAnswerA
+                         ? "192.168.4.1"
+                         : captive_dns::VerdictName(reply.verdict));
         }
 
-        memcpy(tx, rx, question_end);  // reuse the request header + question
-        const uint16_t qtype = static_cast<uint16_t>((rx[question_end - 4] << 8) |
-                                                     rx[question_end - 3]);
-        const bool answer_a = qtype == 1 /* A */ || qtype == 255 /* ANY */;
-        tx[2] = 0x81;  // QR=1, opcode=0, RD=1
-        tx[3] = 0x80;  // RA=1, RCODE=0 (NOERROR)
-        tx[4] = 0x00;
-        tx[5] = 0x01;  // QDCOUNT = 1 (only the first question is echoed)
-        tx[6] = 0x00;
-        tx[7] = answer_a ? 0x01 : 0x00;  // ANCOUNT: AAAA/HTTPS/etc. get NODATA, not an A record
-        tx[8] = 0x00;
-        tx[9] = 0x00;  // NSCOUNT = 0
-        tx[10] = 0x00;
-        tx[11] = 0x00;  // ARCOUNT = 0
-
-        int p = question_end;
-        if (answer_a) {
-            tx[p++] = 0xC0;  // NAME = pointer...
-            tx[p++] = 0x0C;  // ...to offset 12 (the question name)
-            tx[p++] = 0x00;
-            tx[p++] = 0x01;  // TYPE A
-            tx[p++] = 0x00;
-            tx[p++] = 0x01;  // CLASS IN
-            tx[p++] = 0x00;
-            tx[p++] = 0x00;
-            tx[p++] = 0x00;
-            tx[p++] = 0x3C;  // TTL = 60s
-            tx[p++] = 0x00;
-            tx[p++] = 0x04;  // RDLENGTH = 4
-            tx[p++] = 192;
-            tx[p++] = 168;
-            tx[p++] = 4;
-            tx[p++] = 1;  // RDATA = 192.168.4.1
-        }
-
-        sendto(s_dns_socket, tx, p, 0, reinterpret_cast<sockaddr*>(&client), client_len);
+        sendto(s_dns_socket, tx, reply.length, 0, reinterpret_cast<sockaddr*>(&client),
+               client_len);
     }
 
     if (s_dns_socket >= 0) {
@@ -830,32 +797,95 @@ esp_err_t HandleCaptivePortalRedirect(httpd_req_t* request, httpd_err_code_t)
     return err;
 }
 
-esp_err_t SendEmbeddedAsset(httpd_req_t* request, const uint8_t* start, const uint8_t* end,
-                            const char* content_type)
+struct PortalAsset {
+    const uint8_t* identity_start;
+    const uint8_t* identity_end;
+    const uint8_t* gzip_start;
+    const uint8_t* gzip_end;
+    const char* content_type;
+    const char* cache_control;
+    uint32_t etag_crc;  // Lazily computed over the gzip bytes; httpd is single-threaded.
+};
+
+// The page carries everything, so revalidate it (a 304 is a few hundred bytes) rather than risk
+// a stale UI after a firmware update. index.js / index.css are only fetched by a page cached
+// before the inlining; let those sit in the browser cache for a day.
+PortalAsset s_portal_page = {kPortalPageStart, kPortalPageEnd, kPortalPageGzStart,
+                             kPortalPageGzEnd, "text/html; charset=utf-8", "no-cache", 0};
+PortalAsset s_portal_js = {kIndexJsStart, kIndexJsEnd, kIndexJsGzStart, kIndexJsGzEnd,
+                           "application/javascript; charset=utf-8", "public, max-age=86400", 0};
+PortalAsset s_portal_css = {kIndexCssStart, kIndexCssEnd, kIndexCssGzStart, kIndexCssGzEnd,
+                            "text/css; charset=utf-8", "public, max-age=86400", 0};
+
+bool RequestAcceptsGzip(httpd_req_t* request)
 {
+    char accept[96] = {};
+    // A truncated value (ESP_ERR_HTTPD_RESULT_TRUNC) still holds the first 95 bytes.
+    const esp_err_t err = httpd_req_get_hdr_value_str(request, "Accept-Encoding", accept,
+                                                      sizeof(accept));
+    if (err != ESP_OK && err != ESP_ERR_HTTPD_RESULT_TRUNC) {
+        return false;
+    }
+    for (char* c = accept; *c != '\0'; ++c) {
+        *c = static_cast<char>(std::tolower(static_cast<unsigned char>(*c)));
+    }
+    return std::strstr(accept, "gzip") != nullptr;
+}
+
+esp_err_t SendEmbeddedAsset(httpd_req_t* request, PortalAsset* asset)
+{
+    const bool gzip = RequestAcceptsGzip(request);
+    const uint8_t* start = gzip ? asset->gzip_start : asset->identity_start;
+    const uint8_t* end = gzip ? asset->gzip_end : asset->identity_end;
+    const ssize_t length = end > start ? end - start : 0;
+
+    if (asset->etag_crc == 0) {
+        asset->etag_crc = esp_rom_crc32_le(0, asset->gzip_start,
+                                           static_cast<uint32_t>(asset->gzip_end - asset->gzip_start));
+    }
+    char etag[24];
+    std::snprintf(etag, sizeof(etag), "\"%08lx-%s\"", static_cast<unsigned long>(asset->etag_crc),
+                  gzip ? "gz" : "id");
+
+    httpd_resp_set_type(request, asset->content_type);
+    httpd_resp_set_hdr(request, "Cache-Control", asset->cache_control);
+    httpd_resp_set_hdr(request, "ETag", etag);
+    httpd_resp_set_hdr(request, "Vary", "Accept-Encoding");
+
+    char if_none_match[32] = {};
+    if (httpd_req_get_hdr_value_str(request, "If-None-Match", if_none_match,
+                                    sizeof(if_none_match)) == ESP_OK &&
+        std::strcmp(if_none_match, etag) == 0) {
+        httpd_resp_set_status(request, "304 Not Modified");
+        const esp_err_t err = httpd_resp_send(request, nullptr, 0);
+        LogPortalRequest(request, 304, 0, err, gzip ? "enc=gzip" : "enc=identity");
+        return err;
+    }
+
     httpd_resp_set_status(request, HTTPD_200);
-    httpd_resp_set_type(request, content_type);
-    const ssize_t length = end - start;
-    const esp_err_t err = httpd_resp_send(request, reinterpret_cast<const char*>(start),
-                                          length > 0 ? length : 0);
-    LogPortalRequest(request, 200, length > 0 ? length : 0, err);
+    if (gzip) {
+        httpd_resp_set_hdr(request, "Content-Encoding", "gzip");
+    }
+    const esp_err_t err =
+        httpd_resp_send(request, reinterpret_cast<const char*>(start), length);
+    LogPortalRequest(request, 200, static_cast<size_t>(length), err,
+                     gzip ? "enc=gzip" : "enc=identity");
     return err;
 }
 
 esp_err_t HandlePortalRoot(httpd_req_t* request)
 {
-    return SendEmbeddedAsset(request, kIndexHtmlStart, kIndexHtmlEnd, "text/html; charset=utf-8");
+    return SendEmbeddedAsset(request, &s_portal_page);
 }
 
 esp_err_t HandlePortalIndexJs(httpd_req_t* request)
 {
-    return SendEmbeddedAsset(request, kIndexJsStart, kIndexJsEnd,
-                             "application/javascript; charset=utf-8");
+    return SendEmbeddedAsset(request, &s_portal_js);
 }
 
 esp_err_t HandlePortalIndexCss(httpd_req_t* request)
 {
-    return SendEmbeddedAsset(request, kIndexCssStart, kIndexCssEnd, "text/css; charset=utf-8");
+    return SendEmbeddedAsset(request, &s_portal_css);
 }
 
 esp_err_t HandlePortalStatus(httpd_req_t* request)
@@ -996,10 +1026,19 @@ void StartConfigPortal()
     // fired and the phone's index.js / index.css connections were dropped, leaving an unstyled,
     // script-less page. Keep kPortalSocketReserve sockets back for those other users.
     constexpr int kPortalSocketReserve = 4;  // captive DNS + outbound HTTPS clients + slack
-    constexpr int kPortalMaxSessions = CONFIG_LWIP_MAX_SOCKETS - 3 - kPortalSocketReserve;
+    constexpr int kPortalSocketBudget = CONFIG_LWIP_MAX_SOCKETS - 3 - kPortalSocketReserve;
+    // The page is one inlined, gzipped document now, so a load needs one connection plus the
+    // page's API calls (Safari opens at most 6 per host). Every session that is sending holds
+    // up to CONFIG_LWIP_TCP_SND_BUF_DEFAULT of internal-RAM pbufs plus the Wi-Fi driver's DMA
+    // copies, so don't allow more parallel sessions than a page load can use. Staying below
+    // kPortalSocketBudget also keeps accept() clear of ENFILE, so LRU purge still fires.
+    constexpr int kPortalMaxSessions = std::min(7, kPortalSocketBudget);
     static_assert(kPortalMaxSessions >= 4,
                   "Raise CONFIG_LWIP_MAX_SOCKETS: the portal needs room for parallel page loads");
     config.max_open_sockets = kPortalMaxSessions;
+    // A send that has to wait for Wi-Fi TX buffers can stall for a few seconds when internal
+    // RAM is tight; give it 10 s instead of 5 before httpd drops the connection with EAGAIN.
+    config.send_wait_timeout = 10;
     config.lru_purge_enable = true;
     config.open_fn = OnPortalSocketOpen;
     config.close_fn = OnPortalSocketClose;
