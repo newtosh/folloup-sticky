@@ -3,6 +3,7 @@
 #include "epaper_ui/toast.h"
 
 #include "feedback_service.h"
+#include "gemini_service.h"
 
 #include "dashboard_page_interactions.h"
 #include "dashboard_page_runtime.h"
@@ -279,6 +280,31 @@ ButtonResult ApplySettingsActivateResult(const settings_page_interactions::Activ
         (void)feedback_service::SetMuted(!feedback_service::IsMuted());
         ApplySettingsPageStateUpdate(display_service::RefreshMode::kPartial);
     };
+    callbacks.refresh = []() {
+        ApplySettingsPageStateUpdate(display_service::RefreshMode::kPartial);
+    };
+    // Gemini key page: the access point is how the key gets typed in (phone, 192.168.71.1). It
+    // is never persisted, so it is off again after a restart.
+    callbacks.turn_on_access_point = []() {
+        const wifi_service::UiState state = wifi_service::GetUiState();
+        wifi_service::SetAccessPointEnabled(!state.access_point_mode);
+    };
+    callbacks.clear_gemini_key = []() {
+        const gemini_service::SettingsSnapshot gemini = gemini_service::GetSnapshot().settings;
+        epaper_ui::ToastState toast = {};
+        toast.visible = true;
+        if (!gemini.has_stored_api_key) {
+            toast.body_text = gemini.has_sdkconfig_api_key ? "Built-in key can't be cleared"
+                                                           : "No key to clear";
+        } else {
+            const gemini_service::Result cleared = gemini_service::ClearStoredApiKey();
+            toast.body_text = cleared.success ? "Gemini key cleared" : "Couldn't clear the key";
+        }
+        (void)overlay_runtime::ShowToastForDuration(toast, 2000);
+        ApplySettingsPageStateUpdate(display_service::RefreshMode::kPartial);
+    };
+    // Same confirm dialog as a 1 s power-key press; confirming runs the verified PMIC soft-off.
+    callbacks.shut_down = []() { (void)overlay_runtime::ShowShutdownModal(); };
     callbacks.toggle_wifi = []() {
         const wifi_service::UiState state = wifi_service::GetUiState();
         wifi_service::SetWifiEnabled(!state.wifi_enabled);

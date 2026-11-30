@@ -77,6 +77,11 @@ public:
     bool IsRoleFocused(page_navigation::NavigationItemRole role) const;
     SettingsAction FocusedAction() const;
 
+    // "Clear key" needs two presses: the first arms it (label changes), moving focus or leaving
+    // the page disarms it.
+    bool clear_key_armed() const { return clear_key_armed_; }
+    void set_clear_key_armed(bool armed) { clear_key_armed_ = armed; }
+
     void BuildState(const SettingsInputs& inputs, epaper_ui::SettingsPageState* out) const;
 
     const page_navigation::NavigationModel& navigation_model() const { return navigation_model_; }
@@ -89,6 +94,7 @@ public:
 
 private:
     SettingsSection section_ = SettingsSection::kRoot;
+    bool clear_key_armed_ = false;
     page_navigation::NavigationModel navigation_model_ =
         page_navigation::BuildSettingsPageNavigationModel();
     page_navigation::RovingFocus focus_{navigation_model_.item_count, 0};

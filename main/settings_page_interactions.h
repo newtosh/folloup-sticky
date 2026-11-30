@@ -26,6 +26,7 @@ enum class ActivateIntent : uint8_t {
     kTurnOnAccessPoint,
     kClearGeminiKey,
     kShutDown,
+    kRefresh,  // the page changed in place (e.g. "Clear key" armed): redraw it
 };
 
 struct ActivateResult {
@@ -53,6 +54,7 @@ struct ActivateCallbacks {
     std::function<void()> turn_on_access_point;
     std::function<void()> clear_gemini_key;
     std::function<void()> shut_down;
+    std::function<void()> refresh;
 };
 
 ActivateResult HandlePrimaryActivate(const SettingsPageCoordinator& coordinator);

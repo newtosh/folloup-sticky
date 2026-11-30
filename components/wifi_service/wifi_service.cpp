@@ -40,6 +40,9 @@ constexpr const char* kTag = "WifiService";
 constexpr const char* kNvsNamespace = "wifi";
 constexpr const char* kSsidKey = "ssid";
 constexpr const char* kPasswordKey = "password";
+// The Settings Wi-Fi switch, remembered across reboots (u8, default on when absent). The access
+// point is never persisted: it is always off after a restart.
+constexpr const char* kEnabledKey = "enabled";
 // Soft-AP subnet. ESP-IDF's default 192.168.4.1/24 collides with home LANs that use 192.168.4.x
 // (e.g. a 192.168.4.0/22 network whose gateway is 192.168.4.1): the board then has two routes
 // to the same addresses and phones on the AP can't tell the portal from the router. Use an
@@ -411,6 +414,34 @@ void ReloadSavedCredentials()
     s_saved_credentials = std::move(credentials);
     if (!s_active_credentials.valid()) {
         s_active_credentials = s_saved_credentials;
+    }
+}
+
+bool LoadWifiEnabledFromNvs()
+{
+    nvs_handle_t handle = 0;
+    if (nvs_open(kNvsNamespace, NVS_READONLY, &handle) != ESP_OK) {
+        return true;
+    }
+    uint8_t enabled = 1;
+    const esp_err_t err = nvs_get_u8(handle, kEnabledKey, &enabled);
+    nvs_close(handle);
+    return err != ESP_OK || enabled != 0;
+}
+
+void SaveWifiEnabledToNvs(bool enabled)
+{
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kNvsNamespace, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(handle, kEnabledKey, enabled ? 1 : 0);
+        if (err == ESP_OK) {
+            err = nvs_commit(handle);
+        }
+        nvs_close(handle);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "Failed to save the Wi-Fi switch: %s", esp_err_to_name(err));
     }
 }
 
@@ -2329,6 +2360,11 @@ esp_err_t Init()
     }
 
     ReloadSavedCredentials();
+    {
+        const bool enabled = LoadWifiEnabledFromNvs();
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        s_wifi_enabled = enabled;
+    }
     s_initialized = true;
     ESP_LOGI(kTag, "Wi-Fi service initialized");
     return ESP_OK;
@@ -2337,6 +2373,17 @@ esp_err_t Init()
 void Start()
 {
     if (!s_initialized && Init() != ESP_OK) {
+        return;
+    }
+    bool enabled = true;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        enabled = s_wifi_enabled;
+    }
+    if (!enabled) {
+        // The user switched Wi-Fi off before the last restart: keep the radio off until they
+        // switch it back on (SetWifiEnabled queues the start then).
+        ESP_LOGI(kTag, "Wi-Fi switch is off (NVS wifi/enabled); not starting Wi-Fi");
         return;
     }
     QueueTransition(TransitionRequest::kStart);
@@ -2365,6 +2412,7 @@ void SetPortalRouteRegistrar(PortalRouteRegistrar registrar, void* context)
 
 void SetWifiEnabled(bool enabled)
 {
+    SaveWifiEnabledToNvs(enabled);
     CancelDelayedReconnect();
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);

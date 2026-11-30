@@ -128,6 +128,9 @@ void ApplyPrimaryActivateResult(const ActivateResult& result,
         case ActivateIntent::kShutDown:
             Run(callbacks.shut_down);
             return;
+        case ActivateIntent::kRefresh:
+            Run(callbacks.refresh);
+            return;
         case ActivateIntent::kNone:
         default:
             return;

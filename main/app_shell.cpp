@@ -1240,6 +1240,12 @@ void HandleGeminiEvent(const gemini_service::Event& event, void*)
         ESP_LOGW(kTag, "Status bar update after Gemini event failed: %s",
                  esp_err_to_name(status_bar_err));
     }
+    // Settings > Gemini key shows the key status: follow a key saved from the portal or cleared
+    // on the device. Off-screen the page gathers fresh values when it is next shown.
+    if (s_startup_complete.load(std::memory_order_relaxed) &&
+        ScreenActiveForRefresh(display_service::ScreenId::kSettings)) {
+        (void)SyncSettingsPageState(true);
+    }
 }
 
 void HandleWifiEvent(const wifi_service::Event& event, void*)

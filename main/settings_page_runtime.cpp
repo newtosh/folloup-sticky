@@ -190,7 +190,20 @@ page_actions::FocusMoveOutcome MoveFocus(int delta)
 settings_page_interactions::ActivateResult ActivateFocusedItem()
 {
     std::lock_guard<std::mutex> lock(s_mutex);
-    return settings_page_interactions::HandlePrimaryActivate(s_coordinator);
+    settings_page_interactions::ActivateResult result =
+        settings_page_interactions::HandlePrimaryActivate(s_coordinator);
+    if (result.intent == settings_page_interactions::ActivateIntent::kClearGeminiKey &&
+        gemini_service::GetSnapshot().settings.has_stored_api_key) {
+        // Two presses: the first arms the button, the second clears. With no stored key the
+        // intent goes through and the page explains why there is nothing to clear.
+        if (!s_coordinator.clear_key_armed()) {
+            s_coordinator.set_clear_key_armed(true);
+            result.intent = settings_page_interactions::ActivateIntent::kRefresh;
+        } else {
+            s_coordinator.set_clear_key_armed(false);
+        }
+    }
+    return result;
 }
 
 footer_runtime::ProjectionState BuildFooterProjectionState()

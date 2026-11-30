@@ -77,6 +77,7 @@ void SetPortalRouteRegistrar(PortalRouteRegistrar registrar, void* context);
 // business knowing about the display, so the owner supplies this.
 using ScanDeferProvider = bool (*)(void* context);
 void SetScanDeferProvider(ScanDeferProvider provider, void* context);
+// The user's Wi-Fi switch; also saved to NVS (wifi/enabled) so it survives restarts.
 void SetWifiEnabled(bool enabled);
 void SetAccessPointEnabled(bool enabled);
 void EnterAccessPointMode();

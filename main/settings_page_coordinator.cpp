@@ -88,12 +88,20 @@ constexpr EntryDef kGeminiEntries[] = {
     {kNote, "Change it from the setup portal:"},
     {kNote, "turn on the access point, join it with"},
     {kNote, "your phone, open 192.168.71.1."},
+    {kButton, "Turn on access point", SettingsAction::kTurnOnAccessPoint},
+    {kButton, "Clear key", SettingsAction::kClearGeminiKey},
 };
 
 constexpr EntryDef kTimeSleepEntries[] = {
     {kHeader, "Clock"},
     {kRow, "Set clock", SettingsAction::kOpenTimeSetting, Value::kTimezoneCity},
     {kRow, "Time source", SettingsAction::kNone, Value::kTimeSource},
+    // Approved design, not built yet: shown greyed out, never focusable.
+    {kHeader, "Sleep (future)"},
+    {kRow, "Quiet hours", SettingsAction::kNone, Value::kFixed, "22:00-07:00", true},
+    {kRow, "Sleep after idle", SettingsAction::kNone, Value::kFixed, "5 min", true},
+    {kRow, "Off after asleep", SettingsAction::kNone, Value::kFixed, "3 days", true},
+    {kNote, "Approved design, not built yet."},
 };
 
 constexpr EntryDef kPowerEntries[] = {
@@ -104,6 +112,7 @@ constexpr EntryDef kPowerEntries[] = {
     {kRow, "AP auto-off", SettingsAction::kNone, Value::kFixed, "10 min"},
     {kRow, "Dialogs close after", SettingsAction::kNone, Value::kFixed, "30 s"},
     {kNote, "Power key: tap lock, 1 s menu, 6 s off"},
+    {kButton, "Shut down", SettingsAction::kShutDown},
 };
 
 constexpr EntryDef kSoundEntries[] = {
@@ -397,6 +406,7 @@ SettingsPageCoordinator::SettingsPageCoordinator() = default;
 void SettingsPageCoordinator::Show(SettingsSection section, SettingsAction focus_action)
 {
     section_ = section;
+    clear_key_armed_ = false;
     navigation_model_ = BuildModel(section);
 
     // A new page opens on its first row (one UP reaches the back chevron); returning to a parent
@@ -422,12 +432,20 @@ void SettingsPageCoordinator::Show(SettingsSection section, SettingsAction focus
 
 bool SettingsPageCoordinator::MoveFocus(int delta)
 {
-    return focus_.Move(delta);
+    const bool moved = focus_.Move(delta);
+    if (moved) {
+        clear_key_armed_ = false;
+    }
+    return moved;
 }
 
 bool SettingsPageCoordinator::SetFocusIndex(int index)
 {
-    return focus_.SetIndex(index);
+    const bool moved = focus_.SetIndex(index);
+    if (moved) {
+        clear_key_armed_ = false;
+    }
+    return moved;
 }
 
 bool SettingsPageCoordinator::IsRoleFocused(NavigationItemRole role) const
@@ -487,6 +505,15 @@ void SettingsPageCoordinator::BuildState(const SettingsInputs& inputs,
                 break;
             case SettingsAction::kEnableOtg:
                 state.label = OtgLabel(inputs.storage.mode);
+                break;
+            case SettingsAction::kTurnOnAccessPoint:
+                state.label = inputs.wifi.access_point_mode ? "Turn off access point"
+                                                            : "Turn on access point";
+                break;
+            case SettingsAction::kClearGeminiKey:
+                if (clear_key_armed_) {
+                    state.label = "Press again to clear";
+                }
                 break;
             case SettingsAction::kFormatSd:
                 if (inputs.storage.mode == storage_service::Mode::kFormatting ||
