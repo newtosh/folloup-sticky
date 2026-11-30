@@ -81,6 +81,16 @@ void SetScanDeferProvider(ScanDeferProvider provider, void* context);
 void SetWifiEnabled(bool enabled);
 void SetAccessPointEnabled(bool enabled);
 void EnterAccessPointMode();
+
+// Drop the soft-AP and its captive portal (HTTP server and DNS) if they are up,
+// so a Gemini TLS handshake can get a contiguous internal block. The station is
+// restarted and, when credentials exist, given a few seconds to come back.
+// Nested calls keep the AP down until the matching Restore. Nothing is written
+// to NVS: a restart still comes up with the AP off.
+void SuspendAccessPointForOutbound();
+// Pair with Suspend. Brings the AP and portal back only if they were running
+// when the outermost Suspend ran.
+void RestoreAccessPointAfterOutbound();
 bool ConnectToNetwork(const std::string& ssid, const std::string& password,
                       bool save_on_success = true);
 bool DisconnectFromNetwork(bool clear_saved_credentials = true);

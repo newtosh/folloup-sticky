@@ -72,6 +72,24 @@ CONFIG_LWIP_MAX_SOCKETS=16
 CONFIG_ESP_WIFI_IRAM_OPT=n
 CONFIG_ESP_WIFI_RX_IRAM_OPT=n
 
+# Gemini TLS needs one contiguous ~16.7 KB internal block. Static RX buffers are
+# taken for the life of esp_wifi_init, about 1.6 KB each, and Kconfig says the
+# count should be at least the AMPDU RX BA window (the IDF default, 6). 10 -> 6
+# returns four buffers (~6.4 KB) and stays on that window, so STA AMPDU is
+# unchanged. Dynamic RX copies are allocated per frame; 32 -> 16 is still above
+# the BA window and enough for one station, and a burst can no longer pin 32
+# frames in internal RAM. The BA window stays at 6.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+
+# Cert verify does an RSA bignum (MPI_ALLOC_FAILED, 0x4290) after the 16.7 KB
+# inbound record buffer has already taken the largest internal hole. Asymmetric
+# 16384/4096 is already the IDF default and was not enough. CUSTOM is not
+# EXTERNAL_MEM_ALLOC: record buffers of 12 KB and up stay internal; smaller
+# mbedtls allocs (the RSA limbs, parsed certs, the 4 KB outbound buffer) try
+# PSRAM first. See gemini_service.
+CONFIG_MBEDTLS_CUSTOM_MEM_ALLOC=y
+
 # Portal TCP send peak: every connection that is sending holds up to TCP_SND_BUF of
 # internal-RAM pbufs (plus the Wi-Fi driver's DMA copies of in-flight frames). 2 x MSS halves
 # that per connection. Costs upload throughput on high-latency links (e.g. Gemini uploads).

@@ -133,6 +133,12 @@ std::atomic<int> s_ap_station_count{0};
 std::atomic<int64_t> s_ap_last_activity_us{0};
 std::atomic<int64_t> s_last_http_us{0};
 std::atomic<uint32_t> s_wifi_stop_generation{0};
+// Bumped when a kDisableAccessPoint transition finishes, so a Gemini caller
+// can wait until the portal and soft-AP are actually down.
+std::atomic<uint32_t> s_ap_quiesce_done{0};
+std::mutex s_outbound_pause_mutex;
+int s_outbound_pause_depth = 0;
+bool s_outbound_should_restore = false;
 std::atomic<bool> s_power_off_requested{false};
 esp_timer_handle_t s_ap_idle_timer = nullptr;
 StatusJsonDecorator s_status_decorator = nullptr;
@@ -1966,6 +1972,7 @@ void HandleTransitionRequest(TransitionRequest request)
             break;
         case TransitionRequest::kDisableAccessPoint:
             StartStationAttempt(false);
+            s_ap_quiesce_done.fetch_add(1);
             break;
         case TransitionRequest::kDisconnectStation:
             DisconnectStationNow(s_clear_saved_credentials_on_disconnect);
@@ -2443,6 +2450,108 @@ void SetAccessPointEnabled(bool enabled)
 
 void EnterAccessPointMode()
 {
+    SetAccessPointEnabled(true);
+}
+
+namespace {
+
+bool AccessPointRadioUp()
+{
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    if (esp_wifi_get_mode(&mode) != ESP_OK) {
+        return false;
+    }
+    return mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA;
+}
+
+void WaitForAccessPointDown(uint32_t seen, uint32_t timeout_ms)
+{
+    const int64_t deadline_us =
+        esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000;
+    while (esp_timer_get_time() < deadline_us) {
+        if (s_ap_quiesce_done.load() != seen && !AccessPointRadioUp()) {
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    ESP_LOGW(kTag, "Timed out waiting for the soft-AP to stop");
+}
+
+void WaitForStationAfterApStop()
+{
+    if (!HasSavedCredentials()) {
+        return;
+    }
+    constexpr int64_t kWaitUs = 15LL * 1000 * 1000;
+    const int64_t deadline_us = esp_timer_get_time() + kWaitUs;
+    while (esp_timer_get_time() < deadline_us) {
+        if (IsConnected()) {
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    ESP_LOGW(kTag, "Station not back after soft-AP stop; Gemini will try anyway");
+}
+
+}  // namespace
+
+void SuspendAccessPointForOutbound()
+{
+    bool stop = false;
+    uint32_t seen = 0;
+    {
+        std::lock_guard<std::mutex> pause(s_outbound_pause_mutex);
+        if (s_outbound_pause_depth == 0) {
+            std::lock_guard<std::mutex> state(s_state_mutex);
+            if (s_access_point_mode) {
+                s_outbound_should_restore = true;
+                stop = true;
+                seen = s_ap_quiesce_done.load();
+            }
+        }
+        ++s_outbound_pause_depth;
+    }
+    if (!stop) {
+        return;
+    }
+
+    ESP_LOGI(kTag, "Gemini outbound: stopping soft-AP and captive portal");
+    CancelDelayedReconnect();
+    {
+        std::lock_guard<std::mutex> state(s_state_mutex);
+        s_access_point_mode = false;
+        s_reconnect_attempts = 0;
+        s_reconnect_suspended = false;
+    }
+    if (!QueueTransition(TransitionRequest::kDisableAccessPoint)) {
+        std::lock_guard<std::mutex> pause(s_outbound_pause_mutex);
+        std::lock_guard<std::mutex> state(s_state_mutex);
+        s_access_point_mode = true;
+        s_outbound_should_restore = false;
+        ESP_LOGW(kTag, "Could not queue soft-AP stop for Gemini");
+        return;
+    }
+    WaitForAccessPointDown(seen, 8000);
+    WaitForStationAfterApStop();
+}
+
+void RestoreAccessPointAfterOutbound()
+{
+    bool restore = false;
+    {
+        std::lock_guard<std::mutex> pause(s_outbound_pause_mutex);
+        if (s_outbound_pause_depth > 0) {
+            --s_outbound_pause_depth;
+        }
+        if (s_outbound_pause_depth == 0 && s_outbound_should_restore) {
+            s_outbound_should_restore = false;
+            restore = true;
+        }
+    }
+    if (!restore) {
+        return;
+    }
+    ESP_LOGI(kTag, "Gemini outbound: restoring soft-AP and captive portal");
     SetAccessPointEnabled(true);
 }
 
