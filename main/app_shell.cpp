@@ -8,6 +8,10 @@
 #include <vector>
 
 #include "button_input_runtime.h"
+#include "cJSON.h"
+#include "epaper_ui/power_screen.h"
+#include "esp_system.h"
+#include "playback_service.h"
 #include "button_service.h"
 #include "device_sleep_service.h"
 #include "device_sleep_runtime.h"
@@ -21,6 +25,7 @@
 #include "footer_runtime.h"
 #include "followup_task_config.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "gemini_service.h"
 #include "log_capture.h"
@@ -50,6 +55,7 @@
 #include "timezone_service.h"
 #include "transcription_service.h"
 #include "ui_refresh_runtime.h"
+#include "waveshare_board.h"
 #include "wifi_service.h"
 #include "dashboard_page_runtime.h"
 #include "recording_archive_service.h"
@@ -67,10 +73,19 @@ constexpr uint32_t kAutoSleepDisplaySleepTimeoutSeconds =
     CONFIG_FOLLOWUP_AUTO_SLEEP_DISPLAY_SLEEP_TIMEOUT_SECONDS;
 constexpr uint32_t kAutoSleepLightSleepTimeoutSeconds =
     CONFIG_FOLLOWUP_AUTO_SLEEP_LIGHT_SLEEP_TIMEOUT_SECONDS;
-constexpr uint32_t kShutdownTaskStackWords = 3072;
+// The power task (shutdown + dialog idle timeout) runs on a PSRAM stack: it draws the power
+// screen synchronously and does no flash writes, and internal RAM is tight (Issue #3).
+constexpr uint32_t kShutdownTaskStackBytes = 8192;
 constexpr TickType_t kPowerButtonReleaseSettleDelay = pdMS_TO_TICKS(500);
+// Dialogs nobody answers are cancelled after this long, so they can't hold off sleep.
+constexpr uint32_t kOverlayIdleTimeoutMs = 30 * 1000;
+constexpr TickType_t kPowerTaskPollPeriod = pdMS_TO_TICKS(1000);
+constexpr TickType_t kUnplugPollPeriod = pdMS_TO_TICKS(250);
 
 TaskHandle_t s_shutdown_task = nullptr;
+// True from the moment shutdown teardown starts. While the board waits for USB to be
+// unplugged, any button or power-key press cancels by restarting (the services are gone).
+std::atomic<bool> s_shutdown_teardown_started{false};
 std::atomic<bool> s_startup_complete = false;
 std::atomic<bool> s_gemini_ready = false;
 std::mutex s_recording_session_feedback_mutex;
@@ -1250,6 +1265,45 @@ void HandleWifiEvent(const wifi_service::Event& event, void*)
     (void)SyncWifiPageState(true);
 }
 
+// FN double-click -> Home. Not while recording/saving, during playback, with a dialog open
+// (overlays consume input before this runs, checked again here), or on the lock screen
+// (Home would bypass the lock). Returns true when the event was consumed.
+bool HandleFunctionDoubleClickHome()
+{
+    const char* skip = nullptr;
+    if (recording_service::IsInitialized()) {
+        const recording_service::UiState recording = recording_service::GetUiState();
+        if (recording.armed || recording.recording || recording.saving || recording.exporting) {
+            skip = "recording";
+        }
+    }
+    if (skip == nullptr && playback_service::IsPlaying()) {
+        skip = "playback";
+    }
+    if (skip == nullptr && overlay_runtime::IsInputCaptured()) {
+        skip = "dialog open";
+    }
+    if (skip == nullptr && lock_screen_runtime::IsActive()) {
+        skip = "lock screen";
+    }
+    if (skip != nullptr) {
+        ESP_LOGI(kTag, "FN double-click Home skipped: %s", skip);
+        return false;
+    }
+    if (display_service::GetCurrentScreen() == display_service::ScreenId::kHome) {
+        ESP_LOGI(kTag, "FN double-click Home: already home");
+        return true;
+    }
+    ESP_LOGI(kTag, "FN double-click: going Home from screen=%d",
+             static_cast<int>(display_service::GetCurrentScreen()));
+    PlayFeedback(feedback_service::FeedbackEvent::kButtonDoubleClick);
+    const esp_err_t err = ShowHomeScreen(display_service::RefreshMode::kFull);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(kTag, "FN double-click Home failed: %s", esp_err_to_name(err));
+    }
+    return true;
+}
+
 void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
 {
     ESP_LOGI(kTag, "Button intent: button=%s event=%s pressed_ms=%lu",
@@ -1322,6 +1376,14 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
         stage_before == device_sleep_service::Stage::kDisplaySleeping) {
         device_sleep_runtime::ArmPowerButtonWakeGesture("display-sleep wake");
         return;
+    }
+
+    // Global: FN double-click goes Home from any page, ahead of the per-page handlers.
+    if (event.button == button_service::ButtonId::kFunction &&
+        event.event == button_service::ButtonEvent::kDoubleClick) {
+        if (HandleFunctionDoubleClickHome()) {
+            return;
+        }
     }
 
     // The ACTION press/hold gesture (arm on press-down, start on long-press,
@@ -1400,6 +1462,11 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
 // hands us a decoded press.
 void HandlePowerKeyPress(power_key_runtime::Press press, void*)
 {
+    if (s_shutdown_teardown_started.load()) {
+        ESP_LOGW(kTag, "Power key during shutdown teardown: cancelling by restart");
+        vTaskDelay(pdMS_TO_TICKS(50));
+        esp_restart();
+    }
     if (press == power_key_runtime::Press::kLong) {
         if constexpr (!kEnablePowerButtonShutdown) {
             ESP_LOGW(kTag, "Power key long press ignored; shutdown is disabled");
@@ -1440,6 +1507,11 @@ void HandlePowerKeyPress(power_key_runtime::Press press, void*)
 
 void HandleButtonEvent(const button_service::ButtonEventInfo& event, void*)
 {
+    if (s_shutdown_teardown_started.load()) {
+        ESP_LOGW(kTag, "Button during shutdown teardown: cancelling by restart");
+        vTaskDelay(pdMS_TO_TICKS(50));
+        esp_restart();
+    }
     button_input_runtime::HandleHardwareEvent(
         event,
         [](const button_service::ButtonEventInfo& dispatched_event) {
@@ -1447,38 +1519,125 @@ void HandleButtonEvent(const button_service::ButtonEventInfo& event, void*)
         });
 }
 
+// Everything that draws current or could re-wake the board once the PMIC cuts the rails.
+void TearDownForPowerOff()
+{
+    s_shutdown_teardown_started.store(true);
+    ESP_LOGW(kTag, "Power-off teardown: begin");
+    if (recording_service::IsInitialized()) {
+        const recording_service::UiState recording = recording_service::GetUiState();
+        if (recording.recording) {
+            ESP_LOGW(kTag, "Power-off teardown: finishing active recording");
+            (void)recording_service::Finish();
+        } else if (recording.armed) {
+            (void)recording_service::Cancel();
+        }
+        for (int i = 0; i < 100 && recording_service::GetUiState().saving; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+    }
+    if (playback_service::IsPlaying()) {
+        playback_service::Stop();
+    }
+
+    const bool wifi_clean = wifi_service::ShutdownForPowerOff(3000);
+    ESP_LOGI(kTag, "Power-off teardown: Wi-Fi/AP stopped (%s)", wifi_clean ? "clean" : "forced");
+
+    const esp_err_t imu_err = imu_service::PowerDown();
+    ESP_LOGI(kTag, "Power-off teardown: IMU power-down %s", esp_err_to_name(imu_err));
+
+    AudioCodec* codec = waveshare_board::GetAudioCodec();
+    if (codec != nullptr) {
+        codec->EnableInput(false);
+        codec->EnableOutput(false);
+        vTaskDelay(pdMS_TO_TICKS(100));  // let an in-flight I2S read/write return
+        codec->Shutdown();               // mutes, closes the ES8311 and drops the amp enable
+    }
+    ESP_LOGI(kTag, "Power-off teardown: codec + amp off");
+
+    const esp_err_t sd_err = storage_service::UnmountForShutdown();
+    ESP_LOGI(kTag, "Power-off teardown: SD unmount %s", esp_err_to_name(sd_err));
+    power_service::StopTelemetryForShutdown();
+    ESP_LOGW(kTag, "Power-off teardown: done");
+}
+
+void ShowPowerScreenOrLog(epaper_ui::PowerScreenKind kind)
+{
+    const esp_err_t err = display_service::ShowPowerScreen(kind);
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "Power screen draw failed: %s", esp_err_to_name(err));
+    }
+}
+
+// Shutdown confirmed. On battery: "Powered off" screen, teardown, verified PMIC power-off.
+// On USB (the PMIC won't cut the rails while VBUS is up): "Unplug to finish", teardown, then
+// wait for VBUS to go away and power off. Never returns.
+[[noreturn]] void RunConfirmedShutdown()
+{
+    ESP_LOGW(kTag, "Shutdown request accepted; waiting for power button release settle");
+    PlayFeedback(feedback_service::FeedbackEvent::kShutdown);
+    vTaskDelay(kPowerButtonReleaseSettleDelay);
+
+    const bool usb = power_service::IsUsbPowerPresentNow();
+    ESP_LOGW(kTag, "Shutdown: power source=%s", usb ? "USB" : "battery");
+    ShowPowerScreenOrLog(usb ? epaper_ui::PowerScreenKind::kUnplugToFinish
+                             : epaper_ui::PowerScreenKind::kPoweredOff);
+    TearDownForPowerOff();
+
+    bool showing_powered_off = !usb;
+    while (true) {
+        if (power_service::IsUsbPowerPresentNow()) {
+            if (showing_powered_off) {
+                ShowPowerScreenOrLog(epaper_ui::PowerScreenKind::kUnplugToFinish);
+                showing_powered_off = false;
+            }
+            ESP_LOGW(kTag, "Shutdown: waiting for USB unplug (any button cancels)");
+            while (power_service::IsUsbPowerPresentNow()) {
+                vTaskDelay(kUnplugPollPeriod);
+            }
+            ESP_LOGW(kTag, "Shutdown: USB unplugged; powering off");
+        }
+        if (!showing_powered_off) {
+            ShowPowerScreenOrLog(epaper_ui::PowerScreenKind::kPoweredOff);
+            showing_powered_off = true;
+        }
+        const esp_err_t err = power_service::PowerOffVerified(3);
+        if (err == ESP_ERR_INVALID_STATE) {
+            continue;  // USB came back between the check and the write
+        }
+        // Every write was ignored on battery. Say so on screen; the 6 s hold still works.
+        ShowPowerScreenOrLog(epaper_ui::PowerScreenKind::kPowerOffFailed);
+        showing_powered_off = false;
+        while (!power_service::IsUsbPowerPresentNow()) {
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            if (power_service::PowerOffVerified(1) != ESP_FAIL) {
+                break;
+            }
+        }
+    }
+}
+
 void ShutdownTask(void*)
 {
     while (true) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        ESP_LOGW(kTag, "Shutdown request accepted; waiting for power button release settle");
-        PlayFeedback(feedback_service::FeedbackEvent::kShutdown);
-        vTaskDelay(kPowerButtonReleaseSettleDelay);
-        status_bar_runtime::SetShutdownIndicatorVisible(true);
-        const esp_err_t status_bar_err = status_bar_runtime::UpdateDisplayStateAndRefreshNow(
-            display_service::RefreshMode::kPartial);
-        if (status_bar_err != ESP_OK && status_bar_err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(kTag, "Shutdown indicator refresh failed: %s",
-                     esp_err_to_name(status_bar_err));
+        if (ulTaskNotifyTake(pdTRUE, kPowerTaskPollPeriod) > 0) {
+            RunConfirmedShutdown();
         }
-        ESP_LOGW(kTag, "Power button release settled; releasing power hold");
-        const esp_err_t err = power_service::RequestShutdown();
-        if (err != ESP_OK) {
-            overlay_runtime::SetShutdownRequestInProgress(false);
-            status_bar_runtime::SetShutdownIndicatorVisible(false);
-            const esp_err_t clear_err =
-                status_bar_runtime::UpdateDisplayStateAndRequestRefresh(
-                    display_service::RefreshMode::kPartial);
-            if (clear_err != ESP_OK && clear_err != ESP_ERR_INVALID_STATE) {
-                ESP_LOGW(kTag, "Shutdown indicator clear failed: %s",
-                         esp_err_to_name(clear_err));
-            }
-            ESP_LOGW(kTag, "Shutdown request failed: %s", esp_err_to_name(err));
-        } else {
-            overlay_runtime::SetShutdownRequestInProgress(false);
-            ESP_LOGW(kTag, "Shutdown request returned; board may still be powered");
-        }
+        (void)overlay_runtime::DismissIdleOverlays(kOverlayIdleTimeoutMs);
     }
+}
+
+void DecorateStatusJson(cJSON* root, void*)
+{
+    const power_service::PmicPowerReason reason = power_service::GetPmicPowerReason();
+    cJSON* pmic = cJSON_AddObjectToObject(root, "pmic");
+    if (pmic == nullptr) {
+        return;
+    }
+    cJSON_AddNumberToObject(pmic, "power_on_raw", reason.on_raw);
+    cJSON_AddStringToObject(pmic, "power_on_source", reason.on_text);
+    cJSON_AddNumberToObject(pmic, "last_power_off_raw", reason.off_raw);
+    cJSON_AddStringToObject(pmic, "last_power_off_source", reason.off_text);
 }
 
 void StartShutdownTask()
@@ -1487,14 +1646,15 @@ void StartShutdownTask()
         return;
     }
 
-    const BaseType_t created = xTaskCreatePinnedToCore(
+    const BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
         ShutdownTask,
         "app_shutdown",
-        kShutdownTaskStackWords,
+        kShutdownTaskStackBytes,
         nullptr,
         followup_task_config::kPriorityAppShutdown,
         &s_shutdown_task,
-        followup_task_config::kAppCore);
+        followup_task_config::kAppCore,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (created != pdPASS) {
         s_shutdown_task = nullptr;
         ESP_LOGW(kTag, "Failed to create shutdown task");
@@ -1785,6 +1945,7 @@ void Run()
     InitRecordingArchiveService();
     InitGeminiService();
     InitWifiService();
+    wifi_service::SetStatusJsonDecorator(&DecorateStatusJson, nullptr);
     InitRecordingService();
     InitTranscriptionService();
     InitRecordingSessionService();

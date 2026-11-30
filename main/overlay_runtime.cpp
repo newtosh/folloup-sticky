@@ -127,8 +127,14 @@ epaper_ui::CardModalState BuildCardModalState(CardModalPurpose purpose)
     return state;
 }
 
+// Last time an overlay was shown, changed or answered. Dialogs left alone longer than the
+// idle timeout are cancelled by DismissIdleOverlays, so a forgotten modal can't hold the
+// auto-sleep blocker (IsShutdownPending) forever.
+int64_t s_last_overlay_activity_us = 0;
+
 void AdvanceOverlayInteractionGenerationLocked()
 {
+    s_last_overlay_activity_us = esp_timer_get_time();
     if (s_overlay_interaction_generation == INT32_MAX) {
         s_overlay_interaction_generation = 1;
         return;
@@ -930,6 +936,7 @@ app_interaction::InputResult HandleButtonEvent(const button_service::ButtonEvent
             !s_keyboard_state.visible && !s_sticky_note_state.visible) {
             return result;
         }
+        s_last_overlay_activity_us = esp_timer_get_time();
 
         const OverlayRefreshSnapshot before = CaptureOverlayRefreshSnapshotLocked();
         if (s_sticky_note_state.visible) {
@@ -1254,6 +1261,86 @@ esp_err_t DismissStickyNotes()
             DetermineOverlayRefreshPolicy(before, CaptureOverlayRefreshSnapshotLocked());
     }
     return SyncOverlayState(true, refresh_policy);
+}
+
+bool DismissIdleOverlays(uint32_t idle_timeout_ms)
+{
+    enum class IdleTarget : uint8_t { kNone, kCard, kSelect, kKeyboard, kSticky };
+    IdleTarget target = IdleTarget::kNone;
+    const char* label = "";
+    KeyboardEventHandler keyboard_handler = nullptr;
+    void* keyboard_context = nullptr;
+    epaper_ui::KeyboardState keyboard_state = {};
+    int64_t idle_ms = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        if (!s_initialized || s_shutdown_request_in_progress) {
+            return false;
+        }
+        idle_ms = (esp_timer_get_time() - s_last_overlay_activity_us) / 1000;
+        if (idle_ms < static_cast<int64_t>(idle_timeout_ms)) {
+            return false;
+        }
+        // Progress cards (formatting, entering/active USB mass storage) belong to a running
+        // operation and are moved on by that flow, so they are never timed out here.
+        const bool card_cancellable =
+            s_card_modal_state.visible &&
+            s_card_modal_purpose != CardModalPurpose::kStorageFormatting &&
+            s_card_modal_purpose != CardModalPurpose::kStorageUsbEntering &&
+            s_card_modal_purpose != CardModalPurpose::kStorageUsbActive;
+        if (s_keyboard_state.visible) {
+            target = IdleTarget::kKeyboard;
+            label = "keyboard";
+            keyboard_handler = s_keyboard_event_handler;
+            keyboard_context = s_keyboard_event_context;
+            keyboard_state = s_keyboard_state;
+        } else if (s_select_modal_state.visible) {
+            target = IdleTarget::kSelect;
+            label = "select modal";
+        } else if (card_cancellable) {
+            target = IdleTarget::kCard;
+            label = s_card_modal_purpose == CardModalPurpose::kShutdownConfirm ? "shutdown dialog"
+                                                                               : "card modal";
+        } else if (s_sticky_note_state.visible) {
+            target = IdleTarget::kSticky;
+            label = "sticky note";
+        }
+        if (target != IdleTarget::kNone) {
+            // Restart the clock so a stacked overlay underneath gets its own full timeout.
+            s_last_overlay_activity_us = esp_timer_get_time();
+        }
+    }
+
+    switch (target) {
+        case IdleTarget::kNone:
+            return false;
+        case IdleTarget::kKeyboard:
+            ESP_LOGW(kTag, "Overlay idle timeout: cancelling %s after %lld ms", label,
+                     static_cast<long long>(idle_ms));
+            // Let the owning page close it the way a Back press would, then make sure.
+            if (keyboard_handler != nullptr) {
+                keyboard_handler(keyboard_state, epaper_ui::KeyboardIntent::kDismiss,
+                                 keyboard_context);
+            }
+            (void)DismissKeyboard();
+            return true;
+        case IdleTarget::kSelect:
+            ESP_LOGW(kTag, "Overlay idle timeout: cancelling %s after %lld ms", label,
+                     static_cast<long long>(idle_ms));
+            (void)DismissSelectModal();
+            return true;
+        case IdleTarget::kCard:
+            ESP_LOGW(kTag, "Overlay idle timeout: cancelling %s after %lld ms", label,
+                     static_cast<long long>(idle_ms));
+            (void)DismissCardModal();
+            return true;
+        case IdleTarget::kSticky:
+            ESP_LOGW(kTag, "Overlay idle timeout: closing %s after %lld ms", label,
+                     static_cast<long long>(idle_ms));
+            (void)DismissStickyNotes();
+            return true;
+    }
+    return false;
 }
 
 }  // namespace overlay_runtime

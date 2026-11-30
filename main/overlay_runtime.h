@@ -60,6 +60,12 @@ esp_err_t DismissKeyboard();
 bool MoveFocus(int delta);
 
 void SetShutdownRequestInProgress(bool in_progress);
+
+// Cancels the topmost dialog (shutdown confirm, select list, keyboard, sticky note, or an
+// informational storage card) once no overlay has been shown, changed or answered for
+// idle_timeout_ms. Progress cards (formatting, USB mass storage) are left alone. Returns
+// true when something was dismissed.
+bool DismissIdleOverlays(uint32_t idle_timeout_ms);
 bool TakePendingFeedback(app_interaction::FeedbackCue* cue);
 
 app_interaction::InputResult HandleButtonEvent(const button_service::ButtonEventInfo& event);

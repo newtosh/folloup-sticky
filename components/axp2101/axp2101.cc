@@ -135,6 +135,42 @@ void Axp2101::PowerOff() {
     shutdown();
 }
 
+bool Axp2101::WritePowerOffBit() {
+    return setRegisterBit(XPOWERS_AXP2101_COMMON_CONFIG, 0);
+}
+
+int Axp2101::ReadPowerOnSource() {
+    return readRegister(XPOWERS_AXP2101_PWRON_STATUS);
+}
+
+int Axp2101::ReadPowerOffSource() {
+    return readRegister(XPOWERS_AXP2101_PWROFF_STATUS);
+}
+
+int Axp2101::ReadPowerOffEnable() {
+    return readRegister(XPOWERS_AXP2101_PWROFF_EN);
+}
+
+int Axp2101::ReadCommonConfig() {
+    return readRegister(XPOWERS_AXP2101_COMMON_CONFIG);
+}
+
+int Axp2101::ConfigureLongPressPowerOff() {
+    const int value = readRegister(XPOWERS_AXP2101_PWROFF_EN);
+    if (value < 0) {
+        return -1;
+    }
+    const uint8_t wanted = static_cast<uint8_t>((value | 0x02) & ~0x01);
+    if (wanted != value && writeRegister(XPOWERS_AXP2101_PWROFF_EN, wanted) != 0) {
+        return -1;
+    }
+    return readRegister(XPOWERS_AXP2101_PWROFF_EN);
+}
+
+void Axp2101::DisableAllIrqs() {
+    disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
+}
+
 int Axp2101::GetInterruptLevel() const {
     if (interrupt_pin_ == GPIO_NUM_NC) {
         return -1;

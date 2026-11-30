@@ -118,6 +118,33 @@ struct Credentials {
 
 bool s_initialized = false;
 bool s_stack_initialized = false;
+
+// Soft-AP idle tracking. An AP nobody uses switches itself off after kApIdleOffUs, and only
+// an AP that is actually in use (a phone joined, or HTTP traffic recently) holds the
+// auto-sleep blocker. LAN clients reach the same httpd, so their requests count as use too.
+constexpr int64_t kApIdleOffUs = 10LL * 60 * 1000 * 1000;
+constexpr int64_t kApRecentHttpUs = 2LL * 60 * 1000 * 1000;
+constexpr uint64_t kApIdleCheckPeriodUs = 30ULL * 1000 * 1000;
+std::atomic<int> s_ap_station_count{0};
+std::atomic<int64_t> s_ap_last_activity_us{0};
+std::atomic<int64_t> s_last_http_us{0};
+std::atomic<uint32_t> s_wifi_stop_generation{0};
+std::atomic<bool> s_power_off_requested{false};
+esp_timer_handle_t s_ap_idle_timer = nullptr;
+StatusJsonDecorator s_status_decorator = nullptr;
+void* s_status_decorator_context = nullptr;
+
+void TouchApActivity()
+{
+    s_ap_last_activity_us.store(esp_timer_get_time());
+}
+
+void RefreshApStationCount()
+{
+    wifi_sta_list_t stations = {};
+    const int count = esp_wifi_ap_get_sta_list(&stations) == ESP_OK ? stations.num : 0;
+    s_ap_station_count.store(count);
+}
 bool s_wifi_enabled = true;
 bool s_connected = false;
 bool s_access_point_mode = false;
@@ -603,6 +630,16 @@ cJSON* BuildStatusJson(const UiState& ui_state, const ScanSnapshot* scan_snapsho
     cJSON_AddStringToObject(root, "ip_address", ui_state.ip_address.c_str());
     cJSON_AddStringToObject(root, "ap_ssid", ui_state.ap_ssid.c_str());
     cJSON_AddStringToObject(root, "ap_url", ui_state.ap_url.c_str());
+    if (ui_state.access_point_mode) {
+        const int64_t idle_s =
+            (esp_timer_get_time() - s_ap_last_activity_us.load()) / (1000 * 1000);
+        cJSON_AddNumberToObject(root, "ap_station_count", s_ap_station_count.load());
+        cJSON_AddNumberToObject(root, "ap_idle_s", static_cast<double>(idle_s));
+        cJSON_AddNumberToObject(root, "ap_auto_off_s", static_cast<double>(kApIdleOffUs / 1000000));
+    }
+    if (s_status_decorator != nullptr) {
+        s_status_decorator(root, s_status_decorator_context);
+    }
     if (scan_snapshot != nullptr) {
         cJSON_AddBoolToObject(root, "scan_in_progress",
                               scan_snapshot->state == ScanState::kRunning);
@@ -715,6 +752,8 @@ esp_err_t OnPortalSocketOpen(httpd_handle_t server, int sockfd)
 {
     s_diag_http_open.fetch_add(1);
     const int live = s_diag_http_live.fetch_add(1) + 1;
+    s_last_http_us.store(esp_timer_get_time());
+    TouchApActivity();
     sockaddr_in6 peer = {};
     socklen_t peer_len = sizeof(peer);
     char peer_text[48] = "?";
@@ -737,6 +776,8 @@ esp_err_t OnPortalSocketOpen(httpd_handle_t server, int sockfd)
 void OnPortalSocketClose(httpd_handle_t, int sockfd)
 {
     const int live = s_diag_http_live.fetch_sub(1) - 1;
+    s_last_http_us.store(esp_timer_get_time());
+    TouchApActivity();
     ESP_LOGI(kTag, "HTTP conn close fd=%d live=%d", sockfd, live);
     close(sockfd);  // a custom close_fn owns closing the socket
 }
@@ -1462,6 +1503,7 @@ void StopWifiNow()
         std::lock_guard<std::mutex> lock(s_state_mutex);
         s_suppress_disconnect_event = false;
     }
+    s_wifi_stop_generation.fetch_add(1);
     Notify(State::kIdle);
 }
 
@@ -1521,6 +1563,10 @@ void EnterAccessPointModeNow()
     }
 
     StartConfigPortal();
+    s_ap_station_count.store(0);
+    TouchApActivity();
+    ESP_LOGI(kTag, "AP up: auto-off after %lld min with no phone and no HTTP",
+             static_cast<long long>(kApIdleOffUs / (60LL * 1000 * 1000)));
     Notify(State::kAccessPointMode, GetUiState().ap_ssid);
 }
 
@@ -2044,6 +2090,8 @@ void OnReconnectDelayElapsed(void*)
 void HandleWifiEvent(int32_t event_id, void* event_data)
 {
     if (event_id == WIFI_EVENT_AP_STACONNECTED || event_id == WIFI_EVENT_AP_STADISCONNECTED) {
+        RefreshApStationCount();
+        TouchApActivity();  // the idle clock restarts when the last phone leaves
         // The captive DNS task logs a heap snapshot for this within ~1 s. Not here: the event
         // task's stack is only CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE (2304 B).
         RequestPortalHeartbeat(event_id == WIFI_EVENT_AP_STACONNECTED ? PortalDiagReason::kApClientJoined
@@ -2170,6 +2218,37 @@ void HandleIpEvent(int32_t event_id, void* event_data)
 
 }  // namespace
 
+namespace {
+
+void CheckAccessPointIdle()
+{
+    if (s_power_off_requested.load()) {
+        return;
+    }
+    bool ap_mode = false;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        ap_mode = s_access_point_mode;
+    }
+    if (!ap_mode) {
+        return;
+    }
+    RefreshApStationCount();
+    if (s_ap_station_count.load() > 0) {
+        TouchApActivity();
+        return;
+    }
+    const int64_t idle_us = esp_timer_get_time() - s_ap_last_activity_us.load();
+    if (idle_us < kApIdleOffUs) {
+        return;
+    }
+    ESP_LOGW(kTag, "AP auto-off: no phone joined and no HTTP for %lld s",
+             static_cast<long long>(idle_us / (1000 * 1000)));
+    SetAccessPointEnabled(false);
+}
+
+}  // namespace
+
 esp_err_t Init()
 {
     if (s_initialized) {
@@ -2211,6 +2290,16 @@ esp_err_t Init()
         .skip_unhandled_events = true,
     };
     ESP_ERROR_CHECK(esp_timer_create(&subnet_timer_args, &s_ap_subnet_check_timer));
+
+    esp_timer_create_args_t ap_idle_timer_args = {
+        .callback = [](void*) { CheckAccessPointIdle(); },
+        .arg = nullptr,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "wifi_ap_idle",
+        .skip_unhandled_events = true,
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&ap_idle_timer_args, &s_ap_idle_timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(s_ap_idle_timer, kApIdleCheckPeriodUs));
 
     s_transition_queue = xQueueCreate(kTransitionQueueDepth, sizeof(TransitionRequest));
     if (s_transition_queue == nullptr) {
@@ -2543,6 +2632,62 @@ const char* StateName(State state)
         default:
             return "unknown";
     }
+}
+
+bool IsAccessPointInUse()
+{
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        if (!s_access_point_mode) {
+            return false;
+        }
+    }
+    if (s_ap_station_count.load() > 0) {
+        return true;
+    }
+    const int64_t last_http = s_last_http_us.load();
+    return last_http != 0 && esp_timer_get_time() - last_http < kApRecentHttpUs;
+}
+
+void SetStatusJsonDecorator(StatusJsonDecorator decorator, void* context)
+{
+    s_status_decorator_context = context;
+    s_status_decorator = decorator;
+}
+
+bool ShutdownForPowerOff(uint32_t timeout_ms)
+{
+    s_power_off_requested.store(true);
+    if (s_ap_idle_timer != nullptr) {
+        esp_timer_stop(s_ap_idle_timer);
+    }
+    CancelDelayedReconnect();
+    {
+        // In memory only: nothing here is persisted, so the next boot comes up as before.
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        s_wifi_enabled = false;
+        s_access_point_mode = false;
+        s_reconnect_suspended = true;
+    }
+    if (!s_initialized || !s_stack_initialized) {
+        return true;
+    }
+    const uint32_t generation = s_wifi_stop_generation.load();
+    const bool queued = QueueTransition(TransitionRequest::kStopWifi);
+    const int64_t deadline_us = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000;
+    while (queued && s_wifi_stop_generation.load() == generation &&
+           esp_timer_get_time() < deadline_us) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (queued && s_wifi_stop_generation.load() != generation) {
+        ESP_LOGI(kTag, "Wi-Fi/AP stopped for power-off");
+        return true;
+    }
+    // The transition worker is stuck (or the queue was full): stop the radio directly.
+    const esp_err_t err = esp_wifi_stop();
+    ESP_LOGW(kTag, "Wi-Fi stop for power-off timed out; esp_wifi_stop -> %s",
+             esp_err_to_name(err));
+    return false;
 }
 
 }  // namespace wifi_service

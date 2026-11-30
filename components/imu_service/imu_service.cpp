@@ -1,5 +1,6 @@
 #include "imu_service.h"
 
+#include <atomic>
 #include <new>
 
 #include "esp_log.h"
@@ -19,7 +20,7 @@ constexpr float kMilliGToG = 1.0f / 1000.0f;
 
 i2c_master_bus_handle_t s_sensor_bus = nullptr;
 Qmi8658* s_imu = nullptr;
-bool s_initialized = false;
+std::atomic<bool> s_initialized{false};
 
 }  // namespace
 
@@ -137,6 +138,17 @@ void LogDebugStatus()
                  static_cast<double>(sample.gyro_y_dps),
                  static_cast<double>(sample.gyro_z_dps));
     }
+}
+
+esp_err_t PowerDown()
+{
+    if (!s_initialized.exchange(false) || s_imu == nullptr) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    // Accel + gyro off (CTRL7) and the chip's sensorDisable bit (CTRL1 bit1): ~6 uA.
+    s_imu->PowerDown();
+    ESP_LOGI(kTag, "IMU powered down");
+    return ESP_OK;
 }
 
 }  // namespace imu_service

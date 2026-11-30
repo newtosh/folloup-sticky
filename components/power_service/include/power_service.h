@@ -71,7 +71,29 @@ void LogDebugStatus();
 esp_err_t SetChargerEnabled(bool enabled);
 esp_err_t ReadRtcTime(std::tm* out_time);
 esp_err_t WriteRtcTime(const std::tm& time);
-esp_err_t RequestShutdown();
+// What the PMIC says powered the board on this boot (REG20) and what powered it off last
+// time (REG21), read once at power-hold time. raw is -1 when the read failed.
+struct PmicPowerReason {
+    bool valid = false;
+    int on_raw = -1;
+    int off_raw = -1;
+    char on_text[96] = "unknown";
+    char off_text[128] = "unknown";
+};
+PmicPowerReason GetPmicPowerReason();
+
+// Live VBUS check over I2C (not the 2 s telemetry cache). False when the PMIC is unreadable.
+bool IsUsbPowerPresentNow();
+
+// Stops the background battery/RTC poller so nothing else talks to the sensor bus while
+// the board is being shut down.
+void StopTelemetryForShutdown();
+
+// Verified soft power-off: clears RTC interrupt flags, masks and clears every PMIC IRQ,
+// writes the power-off bit (REG10 bit0) and retries up to `attempts` times if the board is
+// still alive 500 ms later. Only returns if the board is still running: ESP_ERR_INVALID_STATE
+// when VBUS turned up (USB keeps the PMIC on), ESP_FAIL when every attempt was ignored.
+esp_err_t PowerOffVerified(int attempts = 3);
 
 }  // namespace power_service
 

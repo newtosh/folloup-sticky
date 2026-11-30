@@ -1,5 +1,8 @@
 #include "power_service.h"
 
+#include <atomic>
+#include <cstdio>
+#include <cstring>
 #include <mutex>
 
 #include "axp2101.h"
@@ -16,7 +19,6 @@ namespace {
 
 constexpr const char* kTag = "PowerService";
 constexpr uint16_t kLowBatteryPercentThreshold = 10;
-constexpr TickType_t kShutdownSettleDelay = pdMS_TO_TICKS(200);
 
 // Battery/RTC telemetry rides the shared sensor I2C bus and reads slowly under
 // load. A dedicated low-priority task polls it in the background and caches the
@@ -51,6 +53,64 @@ PowerSnapshot s_cached_power = {};
 TaskHandle_t s_sensor_task = nullptr;
 uint32_t s_battery_fail_streak = 0;
 uint32_t s_rtc_fail_streak = 0;
+std::atomic<bool> s_telemetry_stopped{false};
+PmicPowerReason s_pmic_reason = {};
+
+// TG28/AXP2101 REG20 (power-on source) and REG21 (power-off source) bit names.
+constexpr const char* kPowerOnSourceBits[] = {
+    "power key", "IRQ pin", "VBUS insert", "battery charged", "battery insert", "EN pin",
+    "bit6", "bit7",
+};
+constexpr const char* kPowerOffSourceBits[] = {
+    "power key long press", "software (shutdown)", "EN pin low", "VSYS undervoltage",
+    "VBUS overvoltage", "DCDC undervoltage", "DCDC overvoltage", "die over-temperature",
+};
+
+void DecodePmicBits(int raw, const char* const* names, char* out, size_t out_size)
+{
+    if (raw < 0) {
+        std::snprintf(out, out_size, "read failed");
+        return;
+    }
+    if (raw == 0) {
+        std::snprintf(out, out_size, "none (0x00)");
+        return;
+    }
+    size_t used = 0;
+    out[0] = '\0';
+    for (int bit = 0; bit < 8; ++bit) {
+        if ((raw & (1 << bit)) == 0) {
+            continue;
+        }
+        const int written = std::snprintf(out + used, out_size - used, "%s%s",
+                                          used == 0 ? "" : ", ", names[bit]);
+        if (written < 0 || static_cast<size_t>(written) >= out_size - used) {
+            break;
+        }
+        used += static_cast<size_t>(written);
+    }
+}
+
+void ReadPmicPowerReason()
+{
+    Axp2101* pmic = waveshare_board::GetPmic();
+    if (pmic == nullptr) {
+        return;
+    }
+    PmicPowerReason reason = {};
+    reason.on_raw = pmic->ReadPowerOnSource();
+    reason.off_raw = pmic->ReadPowerOffSource();
+    reason.valid = reason.on_raw >= 0 && reason.off_raw >= 0;
+    DecodePmicBits(reason.on_raw, kPowerOnSourceBits, reason.on_text, sizeof(reason.on_text));
+    DecodePmicBits(reason.off_raw, kPowerOffSourceBits, reason.off_text,
+                   sizeof(reason.off_text));
+    {
+        std::lock_guard<std::mutex> lock(s_snapshot_mutex);
+        s_pmic_reason = reason;
+    }
+    ESP_LOGW(kTag, "PMIC power-on source: %s (REG20=0x%02X); last power-off source: %s (REG21=0x%02X)",
+             reason.on_text, reason.on_raw & 0xFF, reason.off_text, reason.off_raw & 0xFF);
+}
 
 const char* ChargeStateName(ChargeState state)
 {
@@ -233,7 +293,9 @@ void PollSensorsOnce()
 void SensorPollTask(void*)
 {
     for (;;) {
-        PollSensorsOnce();
+        if (!s_telemetry_stopped.load()) {
+            PollSensorsOnce();
+        }
         vTaskDelay(kSensorPollInterval);
     }
 }
@@ -327,6 +389,7 @@ esp_err_t EnablePowerHold()
     esp_err_t err = waveshare_board::EnablePowerHold();
     if (err == ESP_OK) {
         s_power_hold_enabled = true;
+        ReadPmicPowerReason();
     }
     return err;
 }
@@ -447,31 +510,66 @@ esp_err_t WriteRtcTime(const std::tm& time)
     return pcf85063::SetTime(s_rtc_device, time) ? ESP_OK : ESP_FAIL;
 }
 
-esp_err_t RequestShutdown()
+PmicPowerReason GetPmicPowerReason()
 {
-    ESP_LOGI(kTag, "Shutdown requested");
-    esp_err_t rtc_err = ClearRtcInterruptsForShutdown();
-    if (rtc_err != ESP_OK) {
-        ESP_LOGW(kTag, "Continuing shutdown after RTC clear failure");
-    }
+    std::lock_guard<std::mutex> lock(s_snapshot_mutex);
+    return s_pmic_reason;
+}
 
+bool IsUsbPowerPresentNow()
+{
+    Axp2101* pmic = waveshare_board::GetPmic();
+    return pmic != nullptr && pmic->isVbusIn();
+}
+
+void StopTelemetryForShutdown()
+{
+    s_telemetry_stopped.store(true);
+}
+
+esp_err_t PowerOffVerified(int attempts)
+{
     Axp2101* pmic = waveshare_board::GetPmic();
     if (pmic == nullptr) {
         ESP_LOGE(kTag, "PMIC unavailable; cannot power off");
+        return ESP_FAIL;
+    }
+    StopTelemetryForShutdown();
+
+    // A pending RTC alarm/timer flag drives RTC_INT, which is wired into PWRON and would
+    // power the board straight back on; a pending PMIC IRQ keeps the IRQ line low.
+    if (ClearRtcInterruptsForShutdown() != ESP_OK) {
+        ESP_LOGW(kTag, "Continuing power-off after RTC clear failure");
+    }
+    pmic->DisableAllIrqs();
+    pmic->ClearIrqStatus();
+    const uint64_t irq_left = pmic->GetIrqStatus();
+    ESP_LOGI(kTag, "Power-off: PMIC IRQs masked, status after clear=0x%llx",
+             static_cast<unsigned long long>(irq_left));
+
+    s_power_hold_enabled = false;
+    if (attempts < 1) {
+        attempts = 1;
+    }
+    for (int attempt = 1; attempt <= attempts; ++attempt) {
+        if (pmic->isVbusIn()) {
+            ESP_LOGW(kTag, "Power-off attempt %d skipped: VBUS present", attempt);
+            return ESP_ERR_INVALID_STATE;
+        }
+        ESP_LOGW(kTag, "Power-off attempt %d/%d: writing REG10 bit0", attempt, attempts);
+        vTaskDelay(pdMS_TO_TICKS(50));  // let the log line drain
+        const bool written = pmic->WritePowerOffBit();
+        // On a good write the rails drop within a few ms and nothing below runs.
+        vTaskDelay(pdMS_TO_TICKS(500));
+        const int reg10 = pmic->ReadCommonConfig();
+        ESP_LOGE(kTag, "Power-off attempt %d did not take: write=%s REG10=0x%02X vbus=%d",
+                 attempt, written ? "ok" : "failed", reg10 & 0xFF, pmic->isVbusIn() ? 1 : 0);
+    }
+    if (pmic->isVbusIn()) {
         return ESP_ERR_INVALID_STATE;
     }
-
-    // The AXP2101 cuts every rail on shutdown(). On battery the board goes dark
-    // here and never returns; while VBUS is present the PMIC keeps the rail fed
-    // and the call returns, leaving the device running (as intended — you cannot
-    // fully power off a USB-powered board).
-    s_power_hold_enabled = false;
-    ESP_LOGW(kTag, "Powering off via AXP2101 (unplug USB to fully power down)");
-    vTaskDelay(kShutdownSettleDelay);
-    pmic->PowerOff();
-
-    ESP_LOGW(kTag, "AXP2101 power-off returned; board still powered (VBUS present)");
-    return ESP_OK;
+    ESP_LOGE(kTag, "Power-off failed after %d attempts; hold the power key for 6 s", attempts);
+    return ESP_FAIL;
 }
 
 }  // namespace power_service

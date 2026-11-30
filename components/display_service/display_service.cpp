@@ -11,6 +11,7 @@
 #include "epaper_ui/font_renderer.h"
 #include "epaper_ui/keyboard.h"
 #include "epaper_ui/lock_screen.h"
+#include "epaper_ui/power_screen.h"
 #include "epaper_ui/settings_page.h"
 #include "epaper_ui/card_modal.h"
 #include "epaper_ui/sticky_note.h"
@@ -76,6 +77,8 @@ std::mutex s_state_mutex;
 std::mutex s_panel_mutex;
 std::mutex s_command_queue_mutex;
 bool s_display_sleeping = false;
+// Set once a power screen is up; every later draw path bails out (see ShowPowerScreen).
+std::atomic<bool> s_power_screen_shown = false;
 std::atomic<bool> s_refresh_in_progress = false;
 std::atomic<ScreenId> s_current_screen = ScreenId::kHome;
 epaper_ui::StatusBarState s_status_bar_state = {};
@@ -1115,6 +1118,10 @@ void DisplayTask(void*)
                  RefreshScopeName(command.refresh_request.scope),
                  command.source);
         std::lock_guard<std::mutex> lock(s_panel_mutex);
+        if (s_power_screen_shown.load()) {
+            ESP_LOGI(kTag, "Display command dropped: power screen is up");
+            continue;
+        }
         if (s_display_sleeping) {
             if (command.type == DisplayCommandType::kSetScreen) {
                 s_current_screen.store(command.screen, std::memory_order_relaxed);
@@ -1544,7 +1551,7 @@ esp_err_t RefreshCurrentScreen(const RefreshRequest& refresh_request)
     }
 
     std::lock_guard<std::mutex> lock(s_panel_mutex);
-    if (s_display_sleeping) {
+    if (s_display_sleeping || s_power_screen_shown.load()) {
         return ESP_OK;
     }
 
@@ -1600,7 +1607,7 @@ esp_err_t WakeDisplay()
     }
 
     std::lock_guard<std::mutex> lock(s_panel_mutex);
-    if (!s_display_sleeping) {
+    if (!s_display_sleeping || s_power_screen_shown.load()) {
         return ESP_OK;
     }
 
@@ -1619,6 +1626,9 @@ esp_err_t RecoverAfterLightSleep()
     }
 
     std::lock_guard<std::mutex> lock(s_panel_mutex);
+    if (s_power_screen_shown.load()) {
+        return ESP_OK;
+    }
     ESP_RETURN_ON_ERROR(RefreshCurrentScreenLocked(RefreshMode::kFull),
                         kTag,
                         "display light-sleep recovery refresh failed");
@@ -1630,6 +1640,47 @@ esp_err_t RecoverAfterLightSleep()
 bool IsRefreshInProgress()
 {
     return s_refresh_in_progress.load(std::memory_order_relaxed);
+}
+
+esp_err_t ShowPowerScreen(epaper_ui::PowerScreenKind kind)
+{
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    std::lock_guard<std::mutex> lock(s_panel_mutex);
+    s_power_screen_shown.store(true);
+    EpaperPanel& panel = Panel();
+    panel.Clear(true);
+    epaper_ui::DrawPowerScreen(
+        [](int x, int y, void* context) {
+            DrawPortraitPixel(static_cast<uint8_t*>(context), x, y, true);
+        },
+        panel.framebuffer(), kPortraitWidth, kPortraitHeight, kind);
+
+    esp_err_t err = ESP_OK;
+    {
+        RefreshBusyGuard refresh_busy;
+        err = panel.RefreshFullBase();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(kTag, "Power screen refresh failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    LogMetrics(panel.metrics());
+    // Park the controller in deep sleep: the image stays, and no stray command can redraw.
+    const esp_err_t sleep_err = SleepPanelLocked("power screen");
+    ESP_LOGW(kTag, "Power screen shown: %s (panel sleep %s)",
+             kind == epaper_ui::PowerScreenKind::kPoweredOff       ? "Powered off"
+             : kind == epaper_ui::PowerScreenKind::kUnplugToFinish ? "Unplug to finish"
+                                                                    : "Couldn't turn off",
+             esp_err_to_name(sleep_err));
+    return ESP_OK;
+}
+
+bool IsPowerScreenShown()
+{
+    return s_power_screen_shown.load();
 }
 
 }  // namespace display_service
