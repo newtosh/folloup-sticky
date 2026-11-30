@@ -19,6 +19,7 @@
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "mbedtls/platform.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "followup_task_config.h"
@@ -423,16 +424,48 @@ public:
     OutboundAccessPointPause& operator=(const OutboundAccessPointPause&) = delete;
 };
 
-void LogHeapBeforeTls()
+void LogTlsHeap(const char* when)
 {
+    const unsigned internal_free = static_cast<unsigned>(
+        heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     const unsigned largest = static_cast<unsigned>(
         heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    ESP_LOGI(kTag, "Before TLS handshake: largest internal block %u", largest);
+    ESP_LOGI(kTag, "%s: internal_free=%u largest=%u", when, internal_free, largest);
+}
+
+// Record buffers (the ~16.7 KB inbound one) stay in internal RAM. RSA bignum
+// tables during bundle verify are smaller than that and were failing with
+// MPI_ALLOC_FAILED once the record buffer split the largest internal hole, so
+// those allocs try PSRAM. This is not CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC.
+void* MbedtlsCalloc(size_t count, size_t size)
+{
+    if (count != 0 && size > static_cast<size_t>(-1) / count) {
+        return nullptr;
+    }
+    const size_t bytes = count * size;
+    constexpr size_t kInternalRecordMin = 12 * 1024;
+    if (bytes >= kInternalRecordMin) {
+        return heap_caps_calloc(count, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    void* memory = heap_caps_calloc(count, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (memory == nullptr) {
+        memory = heap_caps_calloc(count, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    return memory;
+}
+
+void InstallMbedtlsAllocator()
+{
+    static std::once_flag once;
+    std::call_once(once, [] {
+        mbedtls_platform_set_calloc_free(&MbedtlsCalloc, &heap_caps_free);
+    });
 }
 
 HttpResponse PerformGeminiModelGet(const std::string& api_key,
                                    const std::string& model_name)
 {
+    InstallMbedtlsAllocator();
     OutboundAccessPointPause pause_ap;
     HttpResponse response = {};
     std::string url = kGeminiApiBaseUrl;
@@ -457,8 +490,9 @@ HttpResponse PerformGeminiModelGet(const std::string& api_key,
     esp_http_client_set_header(client, "Accept", "application/json");
     esp_http_client_set_header(client, "User-Agent", "folloup-sticky");
 
-    LogHeapBeforeTls();
+    LogTlsHeap("Before TLS handshake");
     const esp_err_t err = esp_http_client_perform(client);
+    LogTlsHeap(err == ESP_OK ? "After TLS handshake" : "TLS handshake failed");
     response.status_code = esp_http_client_get_status_code(client);
     if (err != ESP_OK) {
         response.error_code = "transport_error";
@@ -568,6 +602,8 @@ void AuthenticationTask(void* arg)
         return;
     }
 
+    // Notify from this stack (8192 words), not from whoever queued the auth.
+    Notify();
     const AuthResult result = Authenticate(context->api_key, context->model_name);
     CompleteAuthentication(context->generation, result);
     vTaskDelete(nullptr);
@@ -806,6 +842,7 @@ esp_err_t HandlePortalRuntimeGet(httpd_req_t* request)
 HttpResponse PerformGeminiPost(const std::string& url, const std::string& api_key,
                                const std::string& body)
 {
+    InstallMbedtlsAllocator();
     OutboundAccessPointPause pause_ap;
     HttpResponse response = {};
 
@@ -830,8 +867,9 @@ HttpResponse PerformGeminiPost(const std::string& url, const std::string& api_ke
     esp_http_client_set_header(client, "User-Agent", "folloup-sticky");
     esp_http_client_set_post_field(client, body.c_str(), static_cast<int>(body.size()));
 
-    LogHeapBeforeTls();
+    LogTlsHeap("Before TLS handshake");
     const esp_err_t err = esp_http_client_perform(client);
+    LogTlsHeap(err == ESP_OK ? "After TLS handshake" : "TLS handshake failed");
     response.status_code = esp_http_client_get_status_code(client);
     if (err != ESP_OK) {
         response.error_code = "transport_error";
@@ -992,6 +1030,7 @@ bool ReadHttpResponseBody(esp_http_client_handle_t client, HttpResponse* respons
 
 HttpResponse PerformUploadStart(const std::string& api_key, size_t num_bytes)
 {
+    InstallMbedtlsAllocator();
     OutboundAccessPointPause pause_ap;
     HttpResponse response = {};
 
@@ -1021,8 +1060,9 @@ HttpResponse PerformUploadStart(const std::string& api_key, size_t num_bytes)
     esp_http_client_set_header(client, "Content-Type", "application/json");
     esp_http_client_set_post_field(client, metadata, std::strlen(metadata));
 
-    LogHeapBeforeTls();
+    LogTlsHeap("Before TLS handshake");
     const esp_err_t err = esp_http_client_perform(client);
+    LogTlsHeap(err == ESP_OK ? "After TLS handshake" : "TLS handshake failed");
     response.status_code = esp_http_client_get_status_code(client);
     if (err != ESP_OK) {
         response.error_code = "transport_error";
@@ -1035,6 +1075,7 @@ HttpResponse PerformUploadStart(const std::string& api_key, size_t num_bytes)
 HttpResponse PerformUploadFinalizePcmWav(const std::string& upload_url,
                                          const recording_service::RecordedClip& clip)
 {
+    InstallMbedtlsAllocator();
     OutboundAccessPointPause pause_ap;
     HttpResponse response = {};
 
@@ -1059,8 +1100,9 @@ HttpResponse PerformUploadFinalizePcmWav(const std::string& upload_url,
     esp_http_client_set_header(client, "X-Goog-Upload-Offset", "0");
     esp_http_client_set_header(client, "X-Goog-Upload-Command", "upload, finalize");
 
-    LogHeapBeforeTls();
+    LogTlsHeap("Before TLS handshake");
     esp_err_t err = esp_http_client_open(client, total_bytes);
+    LogTlsHeap(err == ESP_OK ? "After TLS handshake" : "TLS handshake failed");
     if (err != ESP_OK) {
         response.error_code = "transport_error";
         response.error_message = TransportErrorText(client, err);
@@ -1163,6 +1205,7 @@ uint32_t ResolveUploadChunkCount(const recording_service::RecordedClip& clip)
 
 esp_err_t Init()
 {
+    InstallMbedtlsAllocator();
     Snapshot snapshot = {};
     {
         std::lock_guard<std::mutex> lock(s_mutex);
@@ -1593,7 +1636,7 @@ bool BeginAuthentication()
             s_auth_checked = false;
             s_authenticated = false;
             s_last_http_status = 0;
-            s_last_status_message = "Authenticating with Gemini";
+            s_last_status_message = "Authenticating....";
             s_last_model_resource_name.clear();
             s_last_model_display_name.clear();
             ClearLastErrorLocked();
@@ -1609,8 +1652,9 @@ bool BeginAuthentication()
         return false;
     }
 
-    Notify();
-
+    // The handshake runs on gemini_auth, the same task Wi-Fi connect uses.
+    // Notifying here would rebuild the Summarize page on the caller's stack
+    // (input_callbacks is 4096 words) and overflow it.
     std::unique_ptr<AuthTaskContext> context(new (std::nothrow) AuthTaskContext{
         .api_key = std::move(api_key),
         .model_name = std::move(model_name),

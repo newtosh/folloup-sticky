@@ -356,7 +356,7 @@ void RequestSummaryWithFeedback(summary_service::SummaryKind kind)
         // change: retry it now and run this summary when it passes.
         if (gemini.runtime.request_in_flight || gemini_service::RetryAuthenticationIfIdle()) {
             s_pending_kind.store(kind);
-            ShowStatusToast("Connecting to Gemini...", 4000);
+            ShowStatusToast("Authenticating....");
         } else {
             ShowStatusToast(GeminiProblemText(gemini, gemini_service::GetLastFailure()));
         }
