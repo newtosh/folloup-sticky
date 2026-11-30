@@ -21,3 +21,18 @@ idf_component_register(SRCS "onboarding_page_runtime.cpp" "onboarding_page_inter
                                 transcription_service wifi_service)
 
 target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_17)
+
+# Build identifier: the branch the app was configured from, shown next to the app version
+# (git describe, esp_app_desc) on Settings > About & help and in /api/status.
+execute_process(COMMAND git rev-parse --abbrev-ref HEAD
+                WORKING_DIRECTORY ${PROJECT_DIR}
+                OUTPUT_VARIABLE FOLLOUP_BUILD_BRANCH
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET)
+if(NOT FOLLOUP_BUILD_BRANCH)
+    set(FOLLOUP_BUILD_BRANCH "unknown")
+endif()
+if(EXISTS "${PROJECT_DIR}/.git/HEAD")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PROJECT_DIR}/.git/HEAD")
+endif()
+target_compile_definitions(${COMPONENT_LIB} PRIVATE FOLLOUP_BUILD_BRANCH="${FOLLOUP_BUILD_BRANCH}")

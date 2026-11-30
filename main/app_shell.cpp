@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -10,6 +11,7 @@
 #include "button_input_runtime.h"
 #include "cJSON.h"
 #include "epaper_ui/power_screen.h"
+#include "esp_app_desc.h"
 #include "esp_system.h"
 #include "playback_service.h"
 #include "button_service.h"
@@ -1743,6 +1745,21 @@ void ShutdownTask(void*)
 
 void DecorateStatusJson(cJSON* root, void*)
 {
+    // Build identifier: same version string as Settings > About & help > Firmware.
+    const esp_app_desc_t* app = esp_app_get_description();
+    cJSON_AddStringToObject(root, "build", app != nullptr ? app->version : "unknown");
+    cJSON_AddStringToObject(root, "build_branch", FOLLOUP_BUILD_BRANCH);
+    if (app != nullptr) {
+        char built[40] = {};
+        std::snprintf(built, sizeof(built), "%s %s", app->date, app->time);
+        cJSON_AddStringToObject(root, "build_time", built);
+    }
+#if CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC
+    cJSON_AddStringToObject(root, "tls_alloc", "psram");
+#else
+    cJSON_AddStringToObject(root, "tls_alloc", "internal");
+#endif
+
     const power_service::PmicPowerReason reason = power_service::GetPmicPowerReason();
     cJSON* pmic = cJSON_AddObjectToObject(root, "pmic");
     if (pmic == nullptr) {

@@ -8,6 +8,10 @@
 
 #include "esp_app_desc.h"
 
+#ifndef FOLLOUP_BUILD_BRANCH
+#define FOLLOUP_BUILD_BRANCH "unknown"
+#endif
+
 namespace {
 
 using epaper_ui::SettingsEntryKind;
@@ -32,6 +36,7 @@ enum class Value : uint8_t {
     kMicrophone,
     kStorageFree,
     kFirmware,
+    kBuildBranch,
 };
 
 struct EntryDef {
@@ -133,6 +138,7 @@ constexpr EntryDef kStorageEntries[] = {
 constexpr EntryDef kAboutEntries[] = {
     {kHeader, "Device"},
     {kRow, "Firmware", SettingsAction::kNone, Value::kFirmware},
+    {kRow, "Branch", SettingsAction::kNone, Value::kBuildBranch},
     {kRow, "Board", SettingsAction::kNone, Value::kFixed, "ESP32-S3 3.97\""},
     {kHeader, "Help"},
     {kRow, "Show tutorial", SettingsAction::kShowTutorial},
@@ -382,6 +388,9 @@ void FormatValue(const EntryDef& entry, const SettingsInputs& in, char* out)
             Copy(out, app != nullptr ? app->version : "unknown");
             return;
         }
+        case Value::kBuildBranch:
+            Copy(out, FOLLOUP_BUILD_BRANCH);
+            return;
     }
 }
 
