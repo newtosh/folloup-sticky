@@ -58,3 +58,8 @@ CONFIG_FATFS_LFN_NONE=n
 CONFIG_FATFS_LFN_HEAP=y
 CONFIG_FATFS_LFN_STACK=n
 CONFIG_FATFS_USE_LABEL=y
+
+# Captive portal socket budget. esp_http_server takes max_open_sockets + 3 sockets, and the
+# captive DNS server plus outbound HTTPS (Gemini) need their own. At the default of 10 the
+# portal's parallel asset loads hit ENFILE in accept() (see StartConfigPortal).
+CONFIG_LWIP_MAX_SOCKETS=16

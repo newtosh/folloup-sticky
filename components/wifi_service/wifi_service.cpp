@@ -711,7 +711,13 @@ esp_err_t HandleCaptivePortalRedirect(httpd_req_t* request, httpd_err_code_t)
 {
     httpd_resp_set_status(request, "302 Found");
     httpd_resp_set_hdr(request, "Location", kApRedirectUrl);
-    return httpd_resp_send(request, "", 0);
+    // Every hostname resolves to us, so phones aim all of their background HTTP traffic (OS
+    // connectivity probes, app check-ins) at this server. Don't let those keep-alive sockets
+    // squat on the small session table: close each redirected connection once it is answered.
+    httpd_resp_set_hdr(request, "Connection", "close");
+    const esp_err_t err = httpd_resp_send(request, "", 0);
+    httpd_sess_trigger_close(request->handle, httpd_req_to_sockfd(request));
+    return err;
 }
 
 esp_err_t SendEmbeddedAsset(httpd_req_t* request, const uint8_t* start, const uint8_t* end,
@@ -871,6 +877,17 @@ void StartConfigPortal()
     // Root + WiFi API (scan/configure/status/disconnect) + portal assets (index.js/index.css) plus
     // the timezone_service and gemini_service portal routes registered via the registrar below.
     config.max_uri_handlers = 24;
+    // httpd only LRU-purges once its own session table is full, but it budgets
+    // max_open_sockets + 3 against CONFIG_LWIP_MAX_SOCKETS without knowing about the captive DNS
+    // socket or outbound HTTPS clients (Gemini). With the IDF default of 7 sessions and 10 lwIP
+    // sockets, accept() ran out of sockets (ENFILE) before the table was "full", so LRU purge never
+    // fired and the phone's index.js / index.css connections were dropped, leaving an unstyled,
+    // script-less page. Keep kPortalSocketReserve sockets back for those other users.
+    constexpr int kPortalSocketReserve = 4;  // captive DNS + outbound HTTPS clients + slack
+    constexpr int kPortalMaxSessions = CONFIG_LWIP_MAX_SOCKETS - 3 - kPortalSocketReserve;
+    static_assert(kPortalMaxSessions >= 4,
+                  "Raise CONFIG_LWIP_MAX_SOCKETS: the portal needs room for parallel page loads");
+    config.max_open_sockets = kPortalMaxSessions;
     config.lru_purge_enable = true;
 
     esp_err_t err = httpd_start(&s_portal_server, &config);
