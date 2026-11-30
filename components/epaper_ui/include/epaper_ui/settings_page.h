@@ -1,51 +1,51 @@
 #ifndef EPAPER_UI_SETTINGS_PAGE_H_
 #define EPAPER_UI_SETTINGS_PAGE_H_
 
+#include <array>
 #include <cstdint>
 #include <string_view>
 
-#include "epaper_ui/button.h"
 #include "epaper_ui/global_footer.h"
-#include "epaper_ui/menu_toggle.h"
 #include "epaper_ui/sd_status.h"
 #include "epaper_ui/status_bar.h"
 
 namespace epaper_ui {
 
-enum class SettingsPageItemId : uint8_t {
-    kNone = 0,
-    kWifiToggle,
-    kAccessPointToggle,
-    kEnableOtgButton,
-    kFormatSdButton,
-    kManualOnboardingButton,
+// One generic list page draws the Settings root and every Settings sub-page: H2 section
+// headers, label/value rows (a chevron marks rows that open a sub-page), toggles, full-width
+// buttons, small notes and the SD card status bar.
+enum class SettingsEntryKind : uint8_t {
+    kHeader = 0,
+    kRow,
+    kToggle,
+    kButton,
+    kNote,
+    kSdStatus,
+};
+
+inline constexpr int kSettingsMaxEntries = 14;
+inline constexpr int kSettingsValueMaxLength = 32;
+
+struct SettingsEntryState {
+    SettingsEntryKind kind = SettingsEntryKind::kNote;
+    bool selected = false;
+    bool chevron = false;    // row opens a sub-page
+    bool disabled = false;   // greyed out ("future"): value drawn on a hatched pill
+    bool toggle_on = false;  // kToggle only
+    std::string_view label = {};
+    char value[kSettingsValueMaxLength] = {};
 };
 
 struct SettingsPageState {
     int navigation_focus_index = -1;
     std::string_view title_text = "Settings";
-    MenuToggleState wifi_toggle = {};
-    MenuToggleState access_point_toggle = {};
+    bool show_back = false;
+    bool back_selected = false;
+    int entry_count = 0;
+    std::array<SettingsEntryState, kSettingsMaxEntries> entries = {};
     SdStatusState storage_status = {};
-    ButtonState enable_otg_button = {};
-    ButtonState format_sd_button = {};
-    ButtonState manual_onboarding_button = {};
 };
 
-UiRect SettingsPageItemBounds(int portrait_width,
-                              int portrait_height,
-                              const SettingsPageState& state,
-                              SettingsPageItemId item);
-UiRect SettingsPageItemVisualBounds(int portrait_width,
-                                    int portrait_height,
-                                    const SettingsPageState& state,
-                                    SettingsPageItemId item);
-bool HitTestSettingsPageItem(int portrait_width,
-                             int portrait_height,
-                             const SettingsPageState& state,
-                             int x,
-                             int y,
-                             SettingsPageItemId* item);
 void DrawSettingsPage(uint8_t* framebuffer,
                       int raw_width,
                       int raw_height,

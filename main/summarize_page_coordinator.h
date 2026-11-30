@@ -34,7 +34,9 @@ public:
     bool scroll_container_active() const { return scroll_container_active_; }
     int selected_segment_index() const { return selected_segment_index_; }
 
-    epaper_ui::SummarizePageState BuildState(bool gemini_ready,
+    // busy: a summary is running or waiting on the Gemini key check ("Summarizing..." button).
+    // hint: why a summary can't run / what is happening, shown when there's no cached summary.
+    epaper_ui::SummarizePageState BuildState(bool busy, const std::string& hint,
                                              const summary_service::Snapshot& summary_snapshot) const;
 
     const page_navigation::NavigationModel& navigation_model() const { return navigation_model_; }
@@ -42,7 +44,7 @@ public:
 
 private:
     std::string BuildContentText(const summary_service::Snapshot& summary_snapshot) const;
-    std::string BuildEmptyStateMessage(bool gemini_ready,
+    std::string BuildEmptyStateMessage(const std::string& hint,
                                        const summary_service::Snapshot& summary_snapshot) const;
 
     page_navigation::NavigationModel navigation_model_ =

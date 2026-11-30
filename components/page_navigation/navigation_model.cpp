@@ -16,6 +16,21 @@ void AddItem(NavigationModel& model,
     model.item_count = static_cast<int>(model.items.size());
 }
 
+// Footer focus order, matching the footer's visual order left -> right: Home, Todos, Sticky,
+// Settings (then Mute on the dashboard). item_index is the footer item's identity, not its
+// position (0 Home, 1 Settings, 2 Wifi, 3 Time, 4 Sticky, 5 Mute, 6 Todos). Wifi and Time
+// moved into Settings and are no longer footer items.
+void AddFooterItems(NavigationModel& model)
+{
+    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterHome, 0);
+    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterTodos, 6);
+    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSticky, 4);
+    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSettings, 1);
+}
+
+// item_index of a page's back chevron (never collides with a row or footer identity).
+constexpr int kBackItemIndex = 100;
+
 }  // namespace
 
 const NavigationItemDescriptor* NavigationModel::ItemAt(int index) const
@@ -42,36 +57,23 @@ bool NavigationModel::IsRoleSelected(int selected_index, NavigationItemRole role
     return item != nullptr && item->role == role;
 }
 
-NavigationModel BuildSettingsPageNavigationModel()
+NavigationModel BuildSettingsPageNavigationModel(bool with_back,
+                                                 const int* entry_indexes,
+                                                 int entry_count)
 {
     NavigationModel model = {};
     model.scope = NavigationScope::kSettings;
+    model.items.reserve(static_cast<size_t>((with_back ? 1 : 0) + entry_count + 4));
 
-    AddItem(model,
-            NavigationItemSection::kSettingsPageMenu,
-            NavigationItemRole::kSettingsWifiToggle,
-            0);
-    AddItem(model,
-            NavigationItemSection::kSettingsPageMenu,
-            NavigationItemRole::kSettingsEnableApToggle,
-            1);
-    AddItem(model,
-            NavigationItemSection::kSettingsPageMenu,
-            NavigationItemRole::kSettingsEnableOtgButton,
-            2);
-    AddItem(model,
-            NavigationItemSection::kSettingsPageMenu,
-            NavigationItemRole::kSettingsFormatSdButton,
-            3);
-    AddItem(model,
-            NavigationItemSection::kSettingsPageMenu,
-            NavigationItemRole::kSettingsManualOnboardingButton,
-            4);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSettings, 1);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterWifi, 2);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterTime, 3);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSticky, 4);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterHome, 0);
+    if (with_back) {
+        AddItem(model, NavigationItemSection::kSettingsPageMenu,
+                NavigationItemRole::kSettingsBack, kBackItemIndex);
+    }
+    for (int index = 0; entry_indexes != nullptr && index < entry_count; ++index) {
+        AddItem(model, NavigationItemSection::kSettingsPageMenu,
+                NavigationItemRole::kSettingsListItem, entry_indexes[index]);
+    }
+    AddFooterItems(model);
     return model;
 }
 
@@ -79,6 +81,12 @@ NavigationModel BuildWifiPageNavigationModel()
 {
     NavigationModel model = {};
     model.scope = NavigationScope::kWifi;
+
+    // Back chevron (child of Settings > Wi-Fi & AP): first focus stop, one UP above the list.
+    AddItem(model,
+            NavigationItemSection::kWifiPageControls,
+            NavigationItemRole::kWifiPageBack,
+            kBackItemIndex);
 
     AddItem(model,
             NavigationItemSection::kWifiPageControls,
@@ -100,11 +108,7 @@ NavigationModel BuildWifiPageNavigationModel()
             NavigationItemSection::kWifiPageControls,
             NavigationItemRole::kWifiPageConnectButton,
             4);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSettings, 1);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterWifi, 2);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterTime, 3);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSticky, 4);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterHome, 0);
+    AddFooterItems(model);
     return model;
 }
 
@@ -112,6 +116,10 @@ NavigationModel BuildTimePageNavigationModel()
 {
     NavigationModel model = {};
     model.scope = NavigationScope::kTime;
+
+    // Back chevron (child of Settings > Time & sleep): first focus stop.
+    AddItem(model, NavigationItemSection::kTimePageControls, NavigationItemRole::kTimePageBack,
+            kBackItemIndex);
 
     AddItem(model, NavigationItemSection::kTimePageControls,
             NavigationItemRole::kTimePageTimezone, 0);
@@ -124,11 +132,7 @@ NavigationModel BuildTimePageNavigationModel()
     AddItem(model, NavigationItemSection::kTimePageControls, NavigationItemRole::kTimePageDay, 5);
     AddItem(model, NavigationItemSection::kTimePageControls, NavigationItemRole::kTimePageYear, 6);
     AddItem(model, NavigationItemSection::kTimePageControls, NavigationItemRole::kTimePageSave, 7);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSettings, 1);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterWifi, 2);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterTime, 3);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSticky, 4);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterHome, 0);
+    AddFooterItems(model);
     return model;
 }
 
@@ -141,12 +145,8 @@ NavigationModel BuildDashboardPageNavigationModel()
         AddItem(model, NavigationItemSection::kDashboardPageMenu,
                 NavigationItemRole::kDashboardMenuItem, index);
     }
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSettings, 1);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterWifi, 2);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterTime, 3);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSticky, 4);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterHome, 0);
-    // Mute toggle: dashboard only, last in the footer row (right of Home).
+    AddFooterItems(model);
+    // Mute toggle: dashboard only, last in the footer row (right of Settings).
     AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterMute, 5);
     return model;
 }
@@ -158,11 +158,7 @@ NavigationModel BuildVibeCheckPageNavigationModel()
 
     AddItem(model, NavigationItemSection::kVibeCheckPageControls,
             NavigationItemRole::kVibeCheckPageCard, 0);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSettings, 1);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterWifi, 2);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterTime, 3);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSticky, 4);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterHome, 0);
+    AddFooterItems(model);
     return model;
 }
 
@@ -177,11 +173,7 @@ NavigationModel BuildSummarizePageNavigationModel()
             NavigationItemRole::kSummarizePageScrollContainer, 1);
     AddItem(model, NavigationItemSection::kSummarizePageControls,
             NavigationItemRole::kSummarizePageGetSummaryButton, 2);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSettings, 1);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterWifi, 2);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterTime, 3);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSticky, 4);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterHome, 0);
+    AddFooterItems(model);
     return model;
 }
 
@@ -195,11 +187,7 @@ NavigationModel BuildNotesPageNavigationModel(int timeline_group_count)
         AddItem(model, NavigationItemSection::kNotesPageTimelineGroups,
                 NavigationItemRole::kNotesPageTimelineGroup, index);
     }
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSettings, 1);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterWifi, 2);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterTime, 3);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSticky, 4);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterHome, 0);
+    AddFooterItems(model);
     return model;
 }
 
@@ -213,11 +201,7 @@ NavigationModel BuildTodosPageNavigationModel(int timeline_group_count)
         AddItem(model, NavigationItemSection::kTodosPageTimelineGroups,
                 NavigationItemRole::kTodosPageTimelineGroup, index);
     }
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSettings, 1);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterWifi, 2);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterTime, 3);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSticky, 4);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterHome, 0);
+    AddFooterItems(model);
     return model;
 }
 
@@ -231,11 +215,7 @@ NavigationModel BuildFollowUpPageNavigationModel(int timeline_group_count)
         AddItem(model, NavigationItemSection::kFollowUpPageTimelineGroups,
                 NavigationItemRole::kFollowUpPageTimelineGroup, index);
     }
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSettings, 1);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterWifi, 2);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterTime, 3);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSticky, 4);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterHome, 0);
+    AddFooterItems(model);
     return model;
 }
 
@@ -268,11 +248,7 @@ NavigationModel BuildDetailsPageNavigationModel(bool with_transcribe)
         AddItem(model, NavigationItemSection::kDetailsPageControls,
                 NavigationItemRole::kDetailsPageTranscribeButton, 2);
     }
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSettings, 1);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterWifi, 2);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterTime, 3);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSticky, 4);
-    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterHome, 0);
+    AddFooterItems(model);
     return model;
 }
 

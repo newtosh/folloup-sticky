@@ -8,6 +8,8 @@
 #include "esp_http_server.h"
 #include "esp_wifi_types.h"
 
+struct cJSON;
+
 namespace wifi_service {
 
 enum class State {
@@ -75,6 +77,7 @@ void SetPortalRouteRegistrar(PortalRouteRegistrar registrar, void* context);
 // business knowing about the display, so the owner supplies this.
 using ScanDeferProvider = bool (*)(void* context);
 void SetScanDeferProvider(ScanDeferProvider provider, void* context);
+// The user's Wi-Fi switch; also saved to NVS (wifi/enabled) so it survives restarts.
 void SetWifiEnabled(bool enabled);
 void SetAccessPointEnabled(bool enabled);
 void EnterAccessPointMode();
@@ -91,6 +94,20 @@ bool IsConnected();
 bool IsAccessPointMode();
 bool IsBusy();
 bool HasSavedCredentials();
+
+// True while the soft-AP is up AND in use: a phone is joined, or the portal's httpd saw a
+// request in the last 2 minutes. An idle AP doesn't hold the auto-sleep blocker, and it
+// turns itself off after 10 minutes with no phone and no HTTP.
+bool IsAccessPointInUse();
+
+// Adds extra fields to the /api/status JSON (e.g. the PMIC power-on/off reason).
+using StatusJsonDecorator = void (*)(cJSON* root, void* context);
+void SetStatusJsonDecorator(StatusJsonDecorator decorator, void* context);
+
+// Power-off only: stops the AP, the station and the radio (in memory, nothing persisted),
+// waiting up to timeout_ms for the transition worker. Returns false if it had to fall back
+// to a direct esp_wifi_stop().
+bool ShutdownForPowerOff(uint32_t timeout_ms = 3000);
 
 const char* StateName(State state);
 

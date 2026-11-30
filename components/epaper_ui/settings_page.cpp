@@ -1,154 +1,165 @@
 #include "epaper_ui/settings_page.h"
 
 #include <algorithm>
+#include <string_view>
 
+#include "epaper_ui/button.h"
+#include "epaper_ui/menu_toggle.h"
+#include "epaper_ui/page_title.h"
+#include "project_assets.h"
 #include "render_utils.h"
 
 namespace epaper_ui {
 namespace {
 
-constexpr auto kTitleRole = design::TypographyRole::kHeadingH1;
 constexpr auto kSectionRole = design::TypographyRole::kHeadingH2;
+constexpr auto kRowLabelRole = design::TypographyRole::kLabelLargeBlack;
+constexpr auto kRowValueRole = design::TypographyRole::kLabelMedium;
+constexpr auto kNoteRole = design::TypographyRole::kLabelSmall;
 constexpr int kSideInset = design::spacing::k16;
 constexpr int kTopGap = design::spacing::k16;
-constexpr int kTitleBottomGap = design::spacing::k24;
-constexpr int kNetworkHeadingGap = 0;
-constexpr int kSectionGap = design::spacing::k24;
-constexpr int kStorageStatusGap = design::spacing::k12;
-constexpr int kStorageButtonTopGap = design::spacing::k16;
-constexpr int kButtonStackGap = design::spacing::k12;
+constexpr int kTitleBottomGap = design::spacing::k16;
+constexpr int kRowHeight = 60;
+constexpr int kRowPadding = design::spacing::k12;
+constexpr int kChevronSize = 36;
+constexpr int kPillHeight = 32;
+constexpr int kSdStatusBlockHeight = 60;
 
-struct Layout {
-    UiRect wifi_toggle = {};
-    UiRect access_point_toggle = {};
-    UiRect storage_status = {};
-    UiRect enable_otg_button = {};
-    UiRect format_sd_button = {};
-    UiRect manual_onboarding_button = {};
+struct Canvas {
+    uint8_t* framebuffer;
+    int raw_width;
+    int raw_height;
+    int portrait_width;
+    int portrait_height;
+
+    void Fill(const UiRect& rect, uint8_t tone) const
+    {
+        FillPortraitRect(framebuffer, raw_width, raw_height, portrait_width, portrait_height, rect,
+                         tone);
+    }
+
+    void Text(int x, int y, std::string_view text, design::TypographyRole role,
+              uint8_t tone) const
+    {
+        DrawTypographyText(framebuffer, raw_width, raw_height, portrait_width, portrait_height, x,
+                           y, text, role, tone);
+    }
 };
 
-Layout BuildLayout(int portrait_width, int portrait_height, const SettingsPageState& state)
+// Shortens `text` with a trailing "..." until it fits `max_width` (values such as long SSIDs).
+std::string_view FitText(std::string_view text, int max_width, char* scratch, size_t scratch_size)
 {
-    (void)portrait_height;
-    const int page_x = kSideInset;
-    const int page_width = std::max(0, portrait_width - (2 * kSideInset));
-    const int title_y = StatusBarHeight() + kTopGap;
-    const int title_height = LineHeight(kTitleRole);
+    if (max_width <= 0 || MeasureText(kRowValueRole, text) <= max_width) {
+        return text;
+    }
+    size_t keep = std::min(text.size(), scratch_size - 4);
+    while (keep > 0) {
+        std::copy_n(text.data(), keep, scratch);
+        std::copy_n("...", 3, scratch + keep);
+        const std::string_view candidate(scratch, keep + 3);
+        if (MeasureText(kRowValueRole, candidate) <= max_width) {
+            return candidate;
+        }
+        --keep;
+    }
+    return {};
+}
 
-    const int network_heading_y = title_y + title_height + kTitleBottomGap;
-    const int network_items_y =
-        network_heading_y + LineHeight(kSectionRole) + kNetworkHeadingGap;
+int DrawHeader(const Canvas& canvas, int y, const SettingsEntryState& entry)
+{
+    y += design::spacing::k8;
+    canvas.Text(kSideInset, y, entry.label, kSectionRole, design::color::kBlack);
+    return y + LineHeight(kSectionRole) + design::spacing::k4;
+}
 
-    MenuToggleStyle network_toggle_style = {};
-    network_toggle_style.width = page_width;
-    const UiRect wifi_toggle = MenuToggleBounds(page_x, network_items_y, network_toggle_style);
+int DrawRow(const Canvas& canvas, int y, const SettingsEntryState& entry)
+{
+    const int width = std::max(0, canvas.portrait_width - (2 * kSideInset));
+    const UiRect rect = {kSideInset, y, width, kRowHeight};
+    const uint8_t fg = entry.selected ? design::color::kWhite : design::color::kBlack;
+    if (entry.selected) {
+        canvas.Fill(rect, design::color::kBlack);
+    }
+    canvas.Text(kSideInset + kRowPadding, y + (kRowHeight - LineHeight(kRowLabelRole)) / 2,
+                entry.label, kRowLabelRole, fg);
 
-    MenuToggleStyle access_point_style = network_toggle_style;
-    access_point_style.bottom_border_thickness = 0;
-    const UiRect access_point_toggle =
-        MenuToggleBounds(page_x, wifi_toggle.bottom(), access_point_style);
+    int right = kSideInset + width - design::spacing::k8;
+    if (entry.chevron) {
+        DrawPortraitMonoAsset(canvas.framebuffer, canvas.raw_width, canvas.raw_height,
+                              canvas.portrait_width, canvas.portrait_height, right - kChevronSize,
+                              y + (kRowHeight - kChevronSize) / 2,
+                              project_assets::GetIcon(EmbeddedIconId::kChevronRight), fg);
+        right -= kChevronSize + design::spacing::k4;
+    }
 
-    const int storage_heading_y = access_point_toggle.bottom() + kSectionGap;
-    SdStatusStyle storage_style = {};
-    storage_style.max_width = page_width;
-    const UiRect storage_status = SdStatusBounds(page_x,
-                                                 storage_heading_y + LineHeight(kSectionRole) +
-                                                     kStorageStatusGap,
-                                                 state.storage_status,
-                                                 storage_style);
+    const std::string_view raw_value(entry.value);
+    if (!raw_value.empty()) {
+        const int label_right = kSideInset + kRowPadding + MeasureText(kRowLabelRole, entry.label);
+        const int max_value_width = right - label_right - design::spacing::k16 -
+                                    (entry.disabled ? design::spacing::k16 : 0);
+        char scratch[kSettingsValueMaxLength + 4] = {};
+        const std::string_view value =
+            FitText(raw_value, max_value_width, scratch, sizeof(scratch));
+        const int value_width = MeasureText(kRowValueRole, value);
+        if (entry.disabled && !entry.selected) {
+            // "future" pill: hatched (status-bar tone) fill, like disabled chrome elsewhere.
+            canvas.Fill({right - value_width - design::spacing::k16, y + (kRowHeight - kPillHeight) / 2,
+                         value_width + design::spacing::k16, kPillHeight},
+                        design::status_bar::kBackgroundColor);
+        }
+        canvas.Text(right - value_width - (entry.disabled ? design::spacing::k8 : design::spacing::k4),
+                    y + (kRowHeight - LineHeight(kRowValueRole)) / 2, value, kRowValueRole, fg);
+    }
+    if (!entry.selected) {
+        canvas.Fill({kSideInset, y + kRowHeight - 1, width, 1}, design::color::kBlack);
+    }
+    return y + kRowHeight;
+}
 
-    ButtonStyle otg_button_style = {};
-    otg_button_style.width = page_width;
-    const int button_y = storage_status.bottom() + kStorageButtonTopGap;
-    const UiRect enable_otg_button =
-        ButtonBounds(page_x, button_y, state.enable_otg_button, otg_button_style);
+int DrawToggle(const Canvas& canvas, int y, const SettingsEntryState& entry)
+{
+    MenuToggleStyle style = {};
+    style.width = std::max(0, canvas.portrait_width - (2 * kSideInset));
+    style.horizontal_padding = kRowPadding;
+    MenuToggleState state = {};
+    state.label_text = entry.label;
+    if (entry.selected) {
+        state.toggle_state = entry.toggle_on ? ToggleVisualState::kFocusOn : ToggleVisualState::kFocusOff;
+    } else {
+        state.toggle_state = entry.toggle_on ? ToggleVisualState::kOn : ToggleVisualState::kOff;
+    }
+    DrawMenuToggle(canvas.framebuffer, canvas.raw_width, canvas.raw_height, canvas.portrait_width,
+                   canvas.portrait_height, kSideInset, y, state, style);
+    return MenuToggleBounds(kSideInset, y, style).bottom();
+}
 
-    ButtonStyle format_button_style = {};
-    format_button_style.width = page_width;
-    const UiRect format_sd_button =
-        ButtonBounds(page_x, enable_otg_button.bottom() + kButtonStackGap,
-                     state.format_sd_button, format_button_style);
+int DrawNote(const Canvas& canvas, int y, const SettingsEntryState& entry)
+{
+    canvas.Text(kSideInset + kRowPadding, y + 6, entry.label, kNoteRole, design::color::kBlack);
+    return y + LineHeight(kNoteRole) + kRowPadding;
+}
 
-    ButtonStyle manual_button_style = {};
-    manual_button_style.width = page_width;
-    const UiRect manual_onboarding_button =
-        ButtonBounds(page_x, format_sd_button.bottom() + kButtonStackGap,
-                     state.manual_onboarding_button, manual_button_style);
+int DrawButtonEntry(const Canvas& canvas, int y, const SettingsEntryState& entry)
+{
+    ButtonStyle style = {};
+    style.width = std::max(0, canvas.portrait_width - (2 * kSideInset));
+    const ButtonState state = {.label_text = entry.label, .selected = entry.selected};
+    y += design::spacing::k8;
+    DrawButton(canvas.framebuffer, canvas.raw_width, canvas.raw_height, canvas.portrait_width,
+               canvas.portrait_height, kSideInset, y, state, style);
+    return y + style.height + design::spacing::k4;
+}
 
-    return {
-        .wifi_toggle = wifi_toggle,
-        .access_point_toggle = access_point_toggle,
-        .storage_status = storage_status,
-        .enable_otg_button = enable_otg_button,
-        .format_sd_button = format_sd_button,
-        .manual_onboarding_button = manual_onboarding_button,
-    };
+int DrawStorage(const Canvas& canvas, int y, const SdStatusState& storage)
+{
+    SdStatusStyle style = {};
+    style.max_width = std::max(0, canvas.portrait_width - (2 * kSideInset));
+    DrawSdStatus(canvas.framebuffer, canvas.raw_width, canvas.raw_height, canvas.portrait_width,
+                 canvas.portrait_height, kSideInset, y + design::spacing::k4, storage, style);
+    return y + kSdStatusBlockHeight;
 }
 
 }  // namespace
-
-UiRect SettingsPageItemBounds(int portrait_width,
-                              int portrait_height,
-                              const SettingsPageState& state,
-                              SettingsPageItemId item)
-{
-    const Layout layout = BuildLayout(portrait_width, portrait_height, state);
-    switch (item) {
-        case SettingsPageItemId::kWifiToggle:
-            return layout.wifi_toggle;
-        case SettingsPageItemId::kAccessPointToggle:
-            return layout.access_point_toggle;
-        case SettingsPageItemId::kEnableOtgButton:
-            return layout.enable_otg_button;
-        case SettingsPageItemId::kFormatSdButton:
-            return layout.format_sd_button;
-        case SettingsPageItemId::kManualOnboardingButton:
-            return layout.manual_onboarding_button;
-        case SettingsPageItemId::kNone:
-        default:
-            return {};
-    }
-}
-
-UiRect SettingsPageItemVisualBounds(int portrait_width,
-                                    int portrait_height,
-                                    const SettingsPageState& state,
-                                    SettingsPageItemId item)
-{
-    return SettingsPageItemBounds(portrait_width, portrait_height, state, item);
-}
-
-bool HitTestSettingsPageItem(int portrait_width,
-                             int portrait_height,
-                             const SettingsPageState& state,
-                             int x,
-                             int y,
-                             SettingsPageItemId* item)
-{
-    if (item != nullptr) {
-        *item = SettingsPageItemId::kNone;
-    }
-
-    constexpr SettingsPageItemId kItems[] = {
-        SettingsPageItemId::kWifiToggle,
-        SettingsPageItemId::kAccessPointToggle,
-        SettingsPageItemId::kEnableOtgButton,
-        SettingsPageItemId::kFormatSdButton,
-        SettingsPageItemId::kManualOnboardingButton,
-    };
-    for (SettingsPageItemId candidate : kItems) {
-        const UiRect bounds =
-            SettingsPageItemBounds(portrait_width, portrait_height, state, candidate);
-        if (!bounds.IsEmpty() && bounds.Contains(x, y)) {
-            if (item != nullptr) {
-                *item = candidate;
-            }
-            return true;
-        }
-    }
-
-    return false;
-}
 
 void DrawSettingsPage(uint8_t* framebuffer,
                       int raw_width,
@@ -163,139 +174,42 @@ void DrawSettingsPage(uint8_t* framebuffer,
         return;
     }
 
-    FillPortraitRect(framebuffer,
-                     raw_width,
-                     raw_height,
-                     portrait_width,
-                     portrait_height,
-                     {0, 0, portrait_width, portrait_height},
-                     design::color::kWhite);
-    DrawStatusBar(framebuffer,
-                  raw_width,
-                  raw_height,
-                  portrait_width,
-                  portrait_height,
+    const Canvas canvas = {framebuffer, raw_width, raw_height, portrait_width, portrait_height};
+    canvas.Fill({0, 0, portrait_width, portrait_height}, design::color::kWhite);
+    DrawStatusBar(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
                   status_bar_state);
 
-    const Layout layout = BuildLayout(portrait_width, portrait_height, state);
-    const int title_x = kSideInset;
-    const int title_y = StatusBarHeight() + kTopGap;
-    DrawTypographyText(framebuffer,
-                       raw_width,
-                       raw_height,
-                       portrait_width,
-                       portrait_height,
-                       title_x,
-                       title_y,
-                       state.title_text,
-                       kTitleRole,
-                       design::color::kBlack);
+    int y = DrawPageTitle(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
+                          kSideInset, StatusBarHeight() + kTopGap, state.title_text,
+                          state.show_back, state.back_selected) +
+            kTitleBottomGap;
 
-    DrawTypographyText(framebuffer,
-                       raw_width,
-                       raw_height,
-                       portrait_width,
-                       portrait_height,
-                       title_x,
-                       layout.wifi_toggle.y - kNetworkHeadingGap - LineHeight(kSectionRole),
-                       "Network",
-                       kSectionRole,
-                       design::color::kBlack);
+    const int count = std::clamp(state.entry_count, 0, kSettingsMaxEntries);
+    for (int index = 0; index < count; ++index) {
+        const SettingsEntryState& entry = state.entries[static_cast<size_t>(index)];
+        switch (entry.kind) {
+            case SettingsEntryKind::kHeader:
+                y = DrawHeader(canvas, y, entry);
+                break;
+            case SettingsEntryKind::kRow:
+                y = DrawRow(canvas, y, entry);
+                break;
+            case SettingsEntryKind::kToggle:
+                y = DrawToggle(canvas, y, entry);
+                break;
+            case SettingsEntryKind::kButton:
+                y = DrawButtonEntry(canvas, y, entry);
+                break;
+            case SettingsEntryKind::kNote:
+                y = DrawNote(canvas, y, entry);
+                break;
+            case SettingsEntryKind::kSdStatus:
+                y = DrawStorage(canvas, y, state.storage_status);
+                break;
+        }
+    }
 
-    MenuToggleStyle wifi_style = {};
-    wifi_style.width = layout.wifi_toggle.width;
-    wifi_style.height = layout.wifi_toggle.height;
-    DrawMenuToggle(framebuffer,
-                   raw_width,
-                   raw_height,
-                   portrait_width,
-                   portrait_height,
-                   layout.wifi_toggle.x,
-                   layout.wifi_toggle.y,
-                   state.wifi_toggle,
-                   wifi_style);
-
-    MenuToggleStyle access_point_style = wifi_style;
-    access_point_style.bottom_border_thickness = 0;
-    DrawMenuToggle(framebuffer,
-                   raw_width,
-                   raw_height,
-                   portrait_width,
-                   portrait_height,
-                   layout.access_point_toggle.x,
-                   layout.access_point_toggle.y,
-                   state.access_point_toggle,
-                   access_point_style);
-
-    DrawTypographyText(framebuffer,
-                       raw_width,
-                       raw_height,
-                       portrait_width,
-                       portrait_height,
-                       title_x,
-                       layout.storage_status.y - kStorageStatusGap - LineHeight(kSectionRole),
-                       "Storage",
-                       kSectionRole,
-                       design::color::kBlack);
-
-    SdStatusStyle storage_style = {};
-    storage_style.max_width = layout.storage_status.width;
-    DrawSdStatus(framebuffer,
-                 raw_width,
-                 raw_height,
-                 portrait_width,
-                 portrait_height,
-                 layout.storage_status.x,
-                 layout.storage_status.y,
-                 state.storage_status,
-                 storage_style);
-
-    // Outlined, like Manual onboarding: OTG is a mode toggle, not a destructive action, so
-    // it should not compete with Format SD for emphasis.
-    ButtonStyle otg_button_style = {};
-    otg_button_style.width = layout.enable_otg_button.width;
-    DrawButton(framebuffer,
-               raw_width,
-               raw_height,
-               portrait_width,
-               portrait_height,
-               layout.enable_otg_button.x,
-               layout.enable_otg_button.y,
-               state.enable_otg_button,
-               otg_button_style);
-
-    ButtonStyle format_button_style = {};
-    format_button_style.width = layout.format_sd_button.width;
-    // Primary action on the page -> primary (darker) variant.
-    format_button_style.variant = ButtonVariant::kPrimary;
-    DrawButton(framebuffer,
-               raw_width,
-               raw_height,
-               portrait_width,
-               portrait_height,
-               layout.format_sd_button.x,
-               layout.format_sd_button.y,
-               state.format_sd_button,
-               format_button_style);
-
-    // Secondary utility action -> default (outlined) variant so it reads below Format SD.
-    ButtonStyle manual_button_style = {};
-    manual_button_style.width = layout.manual_onboarding_button.width;
-    DrawButton(framebuffer,
-               raw_width,
-               raw_height,
-               portrait_width,
-               portrait_height,
-               layout.manual_onboarding_button.x,
-               layout.manual_onboarding_button.y,
-               state.manual_onboarding_button,
-               manual_button_style);
-
-    DrawGlobalFooter(framebuffer,
-                     raw_width,
-                     raw_height,
-                     portrait_width,
-                     portrait_height,
+    DrawGlobalFooter(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
                      footer_state);
 }
 

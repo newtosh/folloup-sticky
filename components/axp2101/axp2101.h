@@ -57,6 +57,20 @@ public:
     void ClearIrqStatus();
     uint64_t GetIrqStatus();
     void PowerOff();
+    // Writes the soft power-off bit (REG10 bit0) once. Returns false when the I2C write
+    // itself failed, so the caller can retry; on success the rails drop within a few ms.
+    bool WritePowerOffBit();
+    // Raw PMIC status registers, -1 on an I2C error. REG20 = what powered the PMIC on,
+    // REG21 = what powered it off last time, REG22 = power-off enables, REG10 = common config.
+    int ReadPowerOnSource();
+    int ReadPowerOffSource();
+    int ReadPowerOffEnable();
+    int ReadCommonConfig();
+    // REG22: a PWRON hold past the off-level time is a power-off source (bit1 = 1) and the
+    // action is power off, not restart (bit0 = 0). Returns the read-back register, or -1.
+    int ConfigureLongPressPowerOff();
+    // Masks every PMIC interrupt source (so nothing re-asserts the IRQ line during shutdown).
+    void DisableAllIrqs();
     int GetInterruptLevel() const;
     void SetInterruptCallback(InterruptCallback callback);
 

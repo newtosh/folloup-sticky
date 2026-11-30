@@ -22,11 +22,13 @@ enum class FooterFocusItem : uint8_t {
     kMic,
     kSticky,
     kMute,
+    kTodos,
 };
 
 struct LayoutState {
     bool visible = true;
     bool show_home = false;
+    bool show_todos = false;
     bool show_settings = false;
     bool show_wifi = false;
     bool show_time = false;

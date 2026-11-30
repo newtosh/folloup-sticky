@@ -3,12 +3,19 @@
 #include <climits>
 #include <mutex>
 
+#include "esp_attr.h"
 #include "esp_log.h"
+#include "feedback_service.h"
+#include "gemini_service.h"
 #include "page_navigation/navigation_model.h"
 #include "page_navigation/page_focus_projection.h"
-#include "settings_page_interactions.h"
+#include "power_service.h"
+#include "recording_service.h"
 #include "settings_page_coordinator.h"
+#include "settings_page_interactions.h"
+#include "status_bar_runtime.h"
 #include "storage_service.h"
+#include "timezone_service.h"
 #include "ui_refresh_runtime.h"
 #include "wifi_service.h"
 
@@ -18,8 +25,17 @@ namespace {
 constexpr const char* kTag = "SettingsPageRuntime";
 
 std::mutex s_mutex;
-SettingsPageCoordinator s_coordinator = {};
+// Issue #3 (internal RAM is tight): the coordinator, the live-value scratch and the built page
+// state live in PSRAM. Only the display task and the callers below touch them, under s_mutex.
+EXT_RAM_BSS_ATTR SettingsPageCoordinator s_coordinator;
+EXT_RAM_BSS_ATTR SettingsInputs s_inputs;
+EXT_RAM_BSS_ATTR epaper_ui::SettingsPageState s_page_state;
 int32_t s_interaction_generation = 1;
+bool s_has_pending_section = false;
+SettingsSection s_pending_section = SettingsSection::kRoot;
+SettingsAction s_pending_focus_action = SettingsAction::kNone;
+// PMIC REG21 is read once at boot and never changes afterwards.
+int s_last_power_off_raw = INT_MIN;
 
 void AdvanceInteractionGenerationLocked()
 {
@@ -43,6 +59,8 @@ footer_runtime::FooterFocusItem FooterItemForSelectedIndex(int selected_index)
             return footer_runtime::FooterFocusItem::kHome;
         case 4:
             return footer_runtime::FooterFocusItem::kSticky;
+        case 6:
+            return footer_runtime::FooterFocusItem::kTodos;
         default:
             return footer_runtime::FooterFocusItem::kNone;
     }
@@ -53,56 +71,77 @@ page_navigation::NavigationItemRole FooterRoleForFooterItem(footer_runtime::Foot
     switch (item) {
         case footer_runtime::FooterFocusItem::kSettings:
             return page_navigation::NavigationItemRole::kFooterSettings;
-        case footer_runtime::FooterFocusItem::kWifi:
-            return page_navigation::NavigationItemRole::kFooterWifi;
         case footer_runtime::FooterFocusItem::kHome:
             return page_navigation::NavigationItemRole::kFooterHome;
-        case footer_runtime::FooterFocusItem::kTime:
-            return page_navigation::NavigationItemRole::kFooterTime;
         case footer_runtime::FooterFocusItem::kSticky:
             return page_navigation::NavigationItemRole::kFooterSticky;
-        case footer_runtime::FooterFocusItem::kNone:
-        case footer_runtime::FooterFocusItem::kFolder:
-        case footer_runtime::FooterFocusItem::kMic:
+        case footer_runtime::FooterFocusItem::kTodos:
+            return page_navigation::NavigationItemRole::kFooterTodos;
         default:
             return page_navigation::NavigationItemRole::kUnknown;
     }
 }
 
-footer_runtime::ProjectionState BuildFooterProjectionStateLocked()
+footer_runtime::FooterFocusItem FooterItemForFocusIndex(int focus_index)
 {
     const page_navigation::PageFocusProjection projection =
         page_navigation::ProjectPageFocus(s_coordinator.navigation_model(),
                                           page_navigation::NavigationItemSection::kSettingsPageMenu,
-                                          s_coordinator.focus().index(),
+                                          focus_index,
                                           -1,
                                           -1);
+    return FooterItemForSelectedIndex(projection.footer_selected_index);
+}
+
+footer_runtime::ProjectionState BuildFooterProjectionStateLocked()
+{
     footer_runtime::ProjectionState state = {};
-    state.focused_item = FooterItemForSelectedIndex(projection.footer_selected_index);
+    state.focused_item = FooterItemForFocusIndex(s_coordinator.focus().index());
     return state;
 }
 
-bool FooterProjectionChangedForFocusIndexes(int old_focus_index, int new_focus_index)
+bool SectionShowsStorage(SettingsSection section)
 {
-    const page_navigation::PageFocusProjection old_projection =
-        page_navigation::ProjectPageFocus(s_coordinator.navigation_model(),
-                                          page_navigation::NavigationItemSection::kSettingsPageMenu,
-                                          old_focus_index,
-                                          -1,
-                                          -1);
-    const page_navigation::PageFocusProjection new_projection =
-        page_navigation::ProjectPageFocus(s_coordinator.navigation_model(),
-                                          page_navigation::NavigationItemSection::kSettingsPageMenu,
-                                          new_focus_index,
-                                          -1,
-                                          -1);
-    return FooterItemForSelectedIndex(old_projection.footer_selected_index) !=
-           FooterItemForSelectedIndex(new_projection.footer_selected_index);
+    return section == SettingsSection::kRoot || section == SettingsSection::kStorage;
 }
 
-epaper_ui::SettingsPageState BuildStateLocked()
+// Live values for the rows, gathered into the PSRAM scratch (no large stack temporaries).
+void GatherInputsLocked()
 {
-    return s_coordinator.BuildState(wifi_service::GetUiState(), storage_service::GetSnapshot());
+    SettingsInputs& in = s_inputs;
+    const SettingsSection section = s_coordinator.section();
+    in.wifi = wifi_service::GetUiState();
+    in.storage = storage_service::GetSnapshot();
+    in.has_storage_stats = false;
+    if (SectionShowsStorage(section) && !storage_service::IsWriteBusy() &&
+        in.storage.mode != storage_service::Mode::kFormatting) {
+        in.has_storage_stats = storage_service::GetStorageStats(&in.storage_stats);
+    }
+    in.gemini = gemini_service::GetSnapshot().settings;
+    in.time = timezone_service::GetSnapshot();
+    {
+        const epaper_ui::StatusBarState bar = status_bar_runtime::BuildState();
+        in.clock_text = bar.time_text;
+        in.battery_percent = bar.battery.percent;
+        in.battery_charging = bar.battery.charging;
+    }
+    if (section == SettingsSection::kPower && s_last_power_off_raw == INT_MIN) {
+        s_last_power_off_raw = power_service::GetPmicPowerReason().off_raw;
+    }
+    in.last_power_off_raw = s_last_power_off_raw == INT_MIN ? -1 : s_last_power_off_raw;
+    in.sounds_muted = feedback_service::IsMuted();
+    in.recording = false;
+    if (recording_service::IsInitialized()) {
+        const recording_service::UiState recording = recording_service::GetUiState();
+        in.recording = recording.recording || recording.saving;
+    }
+}
+
+void ShowLocked(SettingsSection section, SettingsAction focus_action)
+{
+    s_coordinator.Show(section, focus_action);
+    AdvanceInteractionGenerationLocked();
+    ESP_LOGI(kTag, "Settings section: %s", SettingsPageCoordinator::SectionName(section));
 }
 
 }  // namespace
@@ -110,7 +149,9 @@ epaper_ui::SettingsPageState BuildStateLocked()
 esp_err_t UpdateDisplayState()
 {
     std::lock_guard<std::mutex> lock(s_mutex);
-    return display_service::SetSettingsPageState(BuildStateLocked());
+    GatherInputsLocked();
+    s_coordinator.BuildState(s_inputs, &s_page_state);
+    return display_service::SetSettingsPageState(s_page_state);
 }
 
 esp_err_t UpdateDisplayStateAndRequestRefresh(display_service::RefreshMode refresh_mode)
@@ -130,30 +171,39 @@ esp_err_t UpdateDisplayStateAndRequestRefresh(
 page_actions::FocusMoveOutcome MoveFocus(int delta)
 {
     page_actions::FocusMoveOutcome result = {};
-    int old_focus_index = -1;
-    int new_focus_index = -1;
-    epaper_ui::SettingsPageState old_state = {};
-    epaper_ui::SettingsPageState new_state = {};
+    footer_runtime::FooterFocusItem old_footer = footer_runtime::FooterFocusItem::kNone;
+    footer_runtime::FooterFocusItem new_footer = footer_runtime::FooterFocusItem::kNone;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        old_focus_index = s_coordinator.focus().index();
-        old_state = BuildStateLocked();
+        old_footer = FooterItemForFocusIndex(s_coordinator.focus().index());
         result = settings_page_interactions::HandleMoveFocus(s_coordinator, delta);
         if (!result.handled) {
             return result;
         }
-        new_focus_index = s_coordinator.focus().index();
-        new_state = BuildStateLocked();
+        new_footer = FooterItemForFocusIndex(s_coordinator.focus().index());
     }
 
-    result.sync_footer_projection =
-        FooterProjectionChangedForFocusIndexes(old_focus_index, new_focus_index);    return result;
+    result.sync_footer_projection = old_footer != new_footer;
+    return result;
 }
 
 settings_page_interactions::ActivateResult ActivateFocusedItem()
 {
     std::lock_guard<std::mutex> lock(s_mutex);
-    return settings_page_interactions::HandlePrimaryActivate(s_coordinator);
+    settings_page_interactions::ActivateResult result =
+        settings_page_interactions::HandlePrimaryActivate(s_coordinator);
+    if (result.intent == settings_page_interactions::ActivateIntent::kClearGeminiKey &&
+        gemini_service::GetSnapshot().settings.has_stored_api_key) {
+        // Two presses: the first arms the button, the second clears. With no stored key the
+        // intent goes through and the page explains why there is nothing to clear.
+        if (!s_coordinator.clear_key_armed()) {
+            s_coordinator.set_clear_key_armed(true);
+            result.intent = settings_page_interactions::ActivateIntent::kRefresh;
+        } else {
+            s_coordinator.set_clear_key_armed(false);
+        }
+    }
+    return result;
 }
 
 footer_runtime::ProjectionState BuildFooterProjectionState()
@@ -165,35 +215,30 @@ footer_runtime::ProjectionState BuildFooterProjectionState()
 page_actions::FocusUpdateOutcome FocusFooterItem(footer_runtime::FooterFocusItem item)
 {
     page_actions::FocusUpdateOutcome result = {};
-    const page_navigation::NavigationItemRole role =
-        FooterRoleForFooterItem(item);
+    const page_navigation::NavigationItemRole role = FooterRoleForFooterItem(item);
     if (role == page_navigation::NavigationItemRole::kUnknown) {
         return result;
     }
 
-    int old_focus_index = -1;
-    int new_focus_index = -1;
-    epaper_ui::SettingsPageState old_state = {};
-    epaper_ui::SettingsPageState new_state = {};
+    footer_runtime::FooterFocusItem old_footer = footer_runtime::FooterFocusItem::kNone;
+    footer_runtime::FooterFocusItem new_footer = footer_runtime::FooterFocusItem::kNone;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         const int focus_index = s_coordinator.navigation_model().IndexOfRole(role);
         if (focus_index < 0) {
             return result;
         }
-        old_focus_index = s_coordinator.focus().index();
-        old_state = BuildStateLocked();
+        old_footer = FooterItemForFocusIndex(s_coordinator.focus().index());
         if (!s_coordinator.SetFocusIndex(focus_index)) {
             return result;
         }
-        new_focus_index = s_coordinator.focus().index();
-        new_state = BuildStateLocked();
+        new_footer = FooterItemForFocusIndex(s_coordinator.focus().index());
     }
 
     result.handled = true;
     result.apply_page_state = true;
-    result.sync_footer_projection =
-        FooterProjectionChangedForFocusIndexes(old_focus_index, new_focus_index);    return result;
+    result.sync_footer_projection = old_footer != new_footer;
+    return result;
 }
 
 void ResetFocus()
@@ -201,11 +246,44 @@ void ResetFocus()
     footer_runtime::ProjectionState projection = {};
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        s_coordinator.Show();
-        AdvanceInteractionGenerationLocked();
+        const SettingsSection section =
+            s_has_pending_section ? s_pending_section : SettingsSection::kRoot;
+        const SettingsAction focus_action =
+            s_has_pending_section ? s_pending_focus_action : SettingsAction::kNone;
+        s_has_pending_section = false;
+        s_pending_section = SettingsSection::kRoot;
+        s_pending_focus_action = SettingsAction::kNone;
+        ShowLocked(section, focus_action);
         projection = BuildFooterProjectionStateLocked();
     }
     footer_runtime::SetProjectionState(projection);
+}
+
+void RequestSection(SettingsSection section, SettingsAction focus_action)
+{
+    std::lock_guard<std::mutex> lock(s_mutex);
+    s_has_pending_section = true;
+    s_pending_section = section;
+    s_pending_focus_action = focus_action;
+}
+
+bool RequestParentSection()
+{
+    std::lock_guard<std::mutex> lock(s_mutex);
+    const SettingsSection section = s_coordinator.section();
+    if (section == SettingsSection::kRoot) {
+        return false;
+    }
+    s_has_pending_section = true;
+    s_pending_section = SettingsSection::kRoot;
+    s_pending_focus_action = SettingsPageCoordinator::ActionOpening(section);
+    return true;
+}
+
+SettingsSection CurrentSection()
+{
+    std::lock_guard<std::mutex> lock(s_mutex);
+    return s_coordinator.section();
 }
 
 }  // namespace settings_page_runtime

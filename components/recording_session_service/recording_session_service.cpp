@@ -685,6 +685,11 @@ bool SubmitTagSelection(int selected_index)
              save_result.clip_saved ? 1 : 0,
              gemini_service::GetSnapshot().runtime.ready ? 1 : 0,
              should_transcribe ? 1 : 0);
+    if (save_result.clip_saved && !should_transcribe) {
+        // Gemini's key check failed earlier (DNS/TLS blip) and only reruns on a network change;
+        // start it now so the next recording (or a manual Transcribe) can go through.
+        (void)gemini_service::RetryAuthenticationIfIdle();
+    }
 
     {
         std::lock_guard<std::mutex> lock(s_mutex);

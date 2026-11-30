@@ -156,7 +156,9 @@ device_sleep_service::BlockerReason GetAutoSleepBlocker(void*)
         return device_sleep_service::BlockerReason::kStorageWrite;
     }
 
-    if (wifi_service::IsAccessPointMode()) {
+    // Only an AP in use (phone joined / recent HTTP) blocks sleep; an idle AP turns itself
+    // off after 10 minutes instead of keeping the board awake.
+    if (wifi_service::IsAccessPointInUse()) {
         return device_sleep_service::BlockerReason::kWifiAccessPoint;
     }
 

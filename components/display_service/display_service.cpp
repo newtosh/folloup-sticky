@@ -11,7 +11,9 @@
 #include "epaper_ui/font_renderer.h"
 #include "epaper_ui/keyboard.h"
 #include "epaper_ui/lock_screen.h"
+#include "epaper_ui/power_screen.h"
 #include "epaper_ui/settings_page.h"
+#include "esp_attr.h"
 #include "epaper_ui/card_modal.h"
 #include "epaper_ui/sticky_note.h"
 #include "epaper_ui/toast.h"
@@ -76,11 +78,16 @@ std::mutex s_state_mutex;
 std::mutex s_panel_mutex;
 std::mutex s_command_queue_mutex;
 bool s_display_sleeping = false;
+// Set once a power screen is up; every later draw path bails out (see ShowPowerScreen).
+std::atomic<bool> s_power_screen_shown = false;
 std::atomic<bool> s_refresh_in_progress = false;
 std::atomic<ScreenId> s_current_screen = ScreenId::kHome;
 epaper_ui::StatusBarState s_status_bar_state = {};
 epaper_ui::GlobalFooterState s_global_footer_state = {};
-epaper_ui::SettingsPageState s_settings_page_state = {};
+// The Settings list state (~0.7 KB of row text) lives in PSRAM (Issue #3): the published copy
+// here and the render copy below, which is kept out of RenderSnapshot for that reason.
+EXT_RAM_BSS_ATTR epaper_ui::SettingsPageState s_settings_page_state;
+EXT_RAM_BSS_ATTR epaper_ui::SettingsPageState s_settings_page_render_state;
 epaper_ui::WifiPageState s_wifi_page_state = {};
 epaper_ui::TimePageState s_time_page_state = {};
 epaper_ui::DashboardPageState s_dashboard_page_state = {};
@@ -103,7 +110,6 @@ bool s_underlay_snapshot_valid = false;
 struct RenderSnapshot {
     epaper_ui::StatusBarState status_bar = {};
     epaper_ui::GlobalFooterState global_footer = {};
-    epaper_ui::SettingsPageState settings_page = {};
     epaper_ui::WifiPageState wifi_page = {};
     epaper_ui::TimePageState time_page = {};
     epaper_ui::DashboardPageState dashboard_page = {};
@@ -178,7 +184,7 @@ const RenderSnapshot& CaptureRenderSnapshot()
     RenderSnapshot& snapshot = s_render_snapshot;
     snapshot.status_bar = s_status_bar_state;
     snapshot.global_footer = s_global_footer_state;
-    snapshot.settings_page = s_settings_page_state;
+    s_settings_page_render_state = s_settings_page_state;
     snapshot.wifi_page = s_wifi_page_state;
     snapshot.time_page = s_time_page_state;
     snapshot.dashboard_page = s_dashboard_page_state;
@@ -362,7 +368,7 @@ void DrawSettingsUnderlay(uint8_t* framebuffer, const RenderSnapshot& snapshot)
                                 WAVESHARE_EPD_HEIGHT,
                                 kPortraitWidth,
                                 kPortraitHeight,
-                                snapshot.settings_page,
+                                s_settings_page_render_state,
                                 snapshot.status_bar,
                                 snapshot.global_footer);
 }
@@ -1115,6 +1121,10 @@ void DisplayTask(void*)
                  RefreshScopeName(command.refresh_request.scope),
                  command.source);
         std::lock_guard<std::mutex> lock(s_panel_mutex);
+        if (s_power_screen_shown.load()) {
+            ESP_LOGI(kTag, "Display command dropped: power screen is up");
+            continue;
+        }
         if (s_display_sleeping) {
             if (command.type == DisplayCommandType::kSetScreen) {
                 s_current_screen.store(command.screen, std::memory_order_relaxed);
@@ -1544,7 +1554,7 @@ esp_err_t RefreshCurrentScreen(const RefreshRequest& refresh_request)
     }
 
     std::lock_guard<std::mutex> lock(s_panel_mutex);
-    if (s_display_sleeping) {
+    if (s_display_sleeping || s_power_screen_shown.load()) {
         return ESP_OK;
     }
 
@@ -1600,7 +1610,7 @@ esp_err_t WakeDisplay()
     }
 
     std::lock_guard<std::mutex> lock(s_panel_mutex);
-    if (!s_display_sleeping) {
+    if (!s_display_sleeping || s_power_screen_shown.load()) {
         return ESP_OK;
     }
 
@@ -1619,6 +1629,9 @@ esp_err_t RecoverAfterLightSleep()
     }
 
     std::lock_guard<std::mutex> lock(s_panel_mutex);
+    if (s_power_screen_shown.load()) {
+        return ESP_OK;
+    }
     ESP_RETURN_ON_ERROR(RefreshCurrentScreenLocked(RefreshMode::kFull),
                         kTag,
                         "display light-sleep recovery refresh failed");
@@ -1630,6 +1643,47 @@ esp_err_t RecoverAfterLightSleep()
 bool IsRefreshInProgress()
 {
     return s_refresh_in_progress.load(std::memory_order_relaxed);
+}
+
+esp_err_t ShowPowerScreen(epaper_ui::PowerScreenKind kind)
+{
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    std::lock_guard<std::mutex> lock(s_panel_mutex);
+    s_power_screen_shown.store(true);
+    EpaperPanel& panel = Panel();
+    panel.Clear(true);
+    epaper_ui::DrawPowerScreen(
+        [](int x, int y, void* context) {
+            DrawPortraitPixel(static_cast<uint8_t*>(context), x, y, true);
+        },
+        panel.framebuffer(), kPortraitWidth, kPortraitHeight, kind);
+
+    esp_err_t err = ESP_OK;
+    {
+        RefreshBusyGuard refresh_busy;
+        err = panel.RefreshFullBase();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(kTag, "Power screen refresh failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    LogMetrics(panel.metrics());
+    // Park the controller in deep sleep: the image stays, and no stray command can redraw.
+    const esp_err_t sleep_err = SleepPanelLocked("power screen");
+    ESP_LOGW(kTag, "Power screen shown: %s (panel sleep %s)",
+             kind == epaper_ui::PowerScreenKind::kPoweredOff       ? "Powered off"
+             : kind == epaper_ui::PowerScreenKind::kUnplugToFinish ? "Unplug to finish"
+                                                                    : "Couldn't turn off",
+             esp_err_to_name(sleep_err));
+    return ESP_OK;
+}
+
+bool IsPowerScreenShown()
+{
+    return s_power_screen_shown.load();
 }
 
 }  // namespace display_service

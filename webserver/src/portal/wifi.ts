@@ -51,6 +51,10 @@ function getSignalIcon(
   return signalIcons.oneBar;
 }
 
+const JOIN_DEADLINE_MS = 90000;
+const JOIN_REQUEST_TIMEOUT_MS = 5000;
+const JOIN_RETRY_MAX_MS = 8000;
+
 export function createWiFiController(deps: WiFiControllerDeps) {
   let networks: Network[] = [];
   let selectedNetwork = '';
@@ -60,6 +64,18 @@ export function createWiFiController(deps: WiFiControllerDeps) {
   let isCheckingStatus = false;
   let isConnecting = false;
   let focusedIndex = -1;
+
+  // One request with a hard timeout, so a socket that died across an AP rejoin can't hang the
+  // join flow (a plain fetch on iOS can sit for a minute or more).
+  async function fetchWithTimeout(path: string, init?: RequestInit): Promise<PortalResponse> {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), JOIN_REQUEST_TIMEOUT_MS);
+    try {
+      return await deps.fetchPortalJson(path, { ...init, signal: controller.signal });
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
 
   function updateWifiStatusCard() {
     deps.wifiStatusCard.hidden = false;
@@ -285,39 +301,67 @@ export function createWiFiController(deps: WiFiControllerDeps) {
     deps.clearFieldError(deps.passwordInput);
 
     isConnecting = true;
-    deps.notify(`Connecting to ${selectedNetwork}...`, 'info');
     deps.onStateChange();
 
+    // Joining a network can move the board's radio to that network's channel. The soft-AP
+    // follows it, so the phone drops off the board's Wi-Fi for a few seconds and rejoins, and
+    // any request in flight (or a stale keep-alive socket) just hangs. So every request below
+    // has its own timeout, and errors are retried with backoff until an overall deadline,
+    // instead of ending the flow on the first failure.
+    const ssid = selectedNetwork;
+    deps.notify(
+      `Connecting to ${ssid}... Your phone may drop off the FolloUp Wi-Fi for a few seconds ` +
+        'while the device switches over. Keep this page open; it will keep checking.',
+      'warning'
+    );
+    const deadline = Date.now() + JOIN_DEADLINE_MS;
     try {
-      const data = await deps.fetchPortalJson('/api/configure', {
-        method: 'POST',
-        body: JSON.stringify({
-          ssid: selectedNetwork,
-          password: deps.passwordInput.value,
-        }),
-      });
+      try {
+        await fetchWithTimeout('/api/configure', {
+          method: 'POST',
+          body: JSON.stringify({
+            ssid,
+            password: deps.passwordInput.value,
+          }),
+        });
+      } catch (error) {
+        // The request may well have reached the device before the radio switched channel;
+        // carry on and let the status checks tell.
+        console.warn('Configure request did not complete; checking status:', error);
+      }
 
-      deps.notify(data.message || 'Connection request sent.', 'info');
-
-      for (let attempt = 0; attempt < deps.statusPollAttempts; attempt++) {
-        await deps.delayMs(deps.statusPollIntervalMs);
-
-        const statusData = await deps.fetchPortalJson('/api/status');
-        applyPortalStatus(statusData);
-
-        if (statusData.connected) {
-          deps.notify(statusData.message || 'Connected.', 'success');
-          break;
+      let delay = deps.statusPollIntervalMs;
+      let failures = 0;
+      while (Date.now() < deadline) {
+        await deps.delayMs(delay);
+        try {
+          const statusData = await fetchWithTimeout('/api/status');
+          failures = 0;
+          delay = deps.statusPollIntervalMs;
+          applyPortalStatus(statusData);
+          if (statusData.connected && (!statusData.ssid || statusData.ssid === ssid)) {
+            const ip = statusData.ip_address ? ` (device IP ${statusData.ip_address})` : '';
+            deps.notify(`Connected to ${statusData.ssid || ssid}${ip}.`, 'success');
+            return;
+          }
+          deps.notify(
+            `Connecting to ${ssid}... (your phone may briefly drop off the FolloUp Wi-Fi)`,
+            'info'
+          );
+        } catch (error) {
+          failures += 1;
+          delay = Math.min(JOIN_RETRY_MAX_MS, deps.statusPollIntervalMs * 2 ** Math.min(failures, 3));
+          console.warn(`Status check failed (${failures}); retrying in ${delay} ms:`, error);
+          deps.notify(
+            `Waiting for the device's Wi-Fi to come back (attempt ${failures})... ` +
+              'If your phone left the FolloUp network, rejoin it; this page keeps checking.',
+            'warning'
+          );
         }
       }
 
-      if (!isCurrentlyConnected) {
-        deps.notify('Connection in progress...', 'info');
-      }
-    } catch (error) {
-      console.error('Connection failed:', error);
       deps.notify(
-        error instanceof Error ? error.message : 'Connection failed.',
+        `Still not connected to ${ssid}. Check the password, or look at the device's screen.`,
         'error'
       );
     } finally {

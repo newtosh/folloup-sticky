@@ -11,13 +11,28 @@ idf_component_register(SRCS "onboarding_page_runtime.cpp" "onboarding_page_inter
                             "status_bar_runtime.cpp"
                             "ui_refresh_runtime.cpp"
                        INCLUDE_DIRS "."
-                       REQUIRES app_update axp2101 board button_service display_service feedback_service
+                       REQUIRES app_update esp_app_format axp2101 board button_service display_service feedback_service
                                 device_sleep_service epaper_ui esp_driver_gpio
-                                esp_hw_support esp_partition gemini_service imu_service power_service
+                                esp_hw_support esp_partition gemini_service imu_service log_capture power_service
                                 nvs_flash page_navigation playback_service project_assets
                                 recording_archive_service
                                 recording_service recording_session_service storage_service
                                 summary_service task_config timezone_service
-                                transcription_service wifi_service)
+                                transcription_service wifi_service portal_net)
 
 target_compile_features(${COMPONENT_LIB} PUBLIC cxx_std_17)
+
+# Build identifier: the branch the app was configured from, shown next to the app version
+# (git describe, esp_app_desc) on Settings > About & help and in /api/status.
+execute_process(COMMAND git rev-parse --abbrev-ref HEAD
+                WORKING_DIRECTORY ${PROJECT_DIR}
+                OUTPUT_VARIABLE FOLLOUP_BUILD_BRANCH
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET)
+if(NOT FOLLOUP_BUILD_BRANCH)
+    set(FOLLOUP_BUILD_BRANCH "unknown")
+endif()
+if(EXISTS "${PROJECT_DIR}/.git/HEAD")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PROJECT_DIR}/.git/HEAD")
+endif()
+target_compile_definitions(${COMPONENT_LIB} PRIVATE FOLLOUP_BUILD_BRANCH="${FOLLOUP_BUILD_BRANCH}")

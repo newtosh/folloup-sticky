@@ -1,0 +1,16 @@
+FolloUp Sticky firmware -- third-party notices
+
+Footer speaker (mute) icons
+  Files:   assets/icons/speaker.png, assets/icons/speaker-muted.png
+           (embedded as kSpeaker / kSpeakerMuted in
+           components/project_assets/generated_epaper_icons.cpp)
+  Source:  Lucide icons "volume-2" (audible) and "volume-x" (muted)
+           https://lucide.dev/icons/volume-2
+           https://lucide.dev/icons/volume-x
+           https://github.com/lucide-icons/lucide/blob/4d3cd580b708fae36625fe547d7ba301dd5c7efc/icons/volume-2.svg
+           https://github.com/lucide-icons/lucide/blob/4d3cd580b708fae36625fe547d7ba301dd5c7efc/icons/volume-x.svg
+           (unmodified copies in assets/icons/source/lucide/)
+  License: ISC License, Copyright (c) 2026 Lucide Icons and Contributors (these two icons are
+           not in Lucide's Feather-derived MIT list). Full text: assets/icons/source/lucide/LICENSE
+  Changes: rasterized to a 36x36 1-bit bitmap (padding and stroke width adjusted, thresholded
+           without dithering) by scripts/render_lucide_icons.py.

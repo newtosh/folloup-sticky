@@ -34,9 +34,14 @@ const EmbeddedImageAsset* FooterIcon(FooterFocusItem item)
             return project_assets::GetIcon(EmbeddedIconId::kFolder);
         case FooterFocusItem::kSticky:
             return project_assets::GetIcon(EmbeddedIconId::kSticky);
+        case FooterFocusItem::kTodos:
+            return project_assets::GetIcon(EmbeddedIconId::kCheckboxChecked);
         case FooterFocusItem::kMute:
-            // Reuses the existing audio waveform icon; the muted state adds a slash at draw time.
-            return project_assets::GetIcon(EmbeddedIconId::kAudio);
+            // Speaker with sound waves (audible) / speaker with an X (muted): Lucide "volume-2" and
+            // "volume-x", ISC License, https://lucide.dev -- see NOTICE and
+            // scripts/render_lucide_icons.py.
+            return project_assets::GetIcon(feedback_service::IsMuted() ? EmbeddedIconId::kSpeakerMuted
+                                                                       : EmbeddedIconId::kSpeaker);
         case FooterFocusItem::kMic:
         case FooterFocusItem::kNone:
         default:
@@ -51,6 +56,7 @@ void ApplyProjectedSelection(epaper_ui::GlobalFooterState* state, FooterFocusIte
     }
 
     state->home.selected = focused_item == FooterFocusItem::kHome;
+    state->todos.selected = focused_item == FooterFocusItem::kTodos;
     state->settings.selected = focused_item == FooterFocusItem::kSettings;
     state->wifi.selected = focused_item == FooterFocusItem::kWifi;
     state->time.selected = focused_item == FooterFocusItem::kTime;
@@ -78,6 +84,7 @@ bool IsMicActive()
 bool LayoutStateEquals(const LayoutState& lhs, const LayoutState& rhs)
 {
     return lhs.visible == rhs.visible && lhs.show_home == rhs.show_home &&
+           lhs.show_todos == rhs.show_todos &&
            lhs.show_settings == rhs.show_settings && lhs.show_wifi == rhs.show_wifi &&
            lhs.show_time == rhs.show_time && lhs.show_folder == rhs.show_folder &&
            lhs.show_mic == rhs.show_mic && lhs.show_sticky == rhs.show_sticky &&
@@ -145,6 +152,9 @@ epaper_ui::GlobalFooterState BuildState()
     state.home.visible = layout.show_home;
     state.home.icon = FooterIcon(FooterFocusItem::kHome);
 
+    state.todos.visible = layout.show_todos;
+    state.todos.icon = FooterIcon(FooterFocusItem::kTodos);
+
     state.settings.visible = layout.show_settings;
     state.settings.icon = FooterIcon(FooterFocusItem::kSettings);
 
@@ -162,7 +172,6 @@ epaper_ui::GlobalFooterState BuildState()
 
     state.mute.visible = layout.show_mute;
     state.mute.icon = FooterIcon(FooterFocusItem::kMute);
-    state.mute.slashed = feedback_service::IsMuted();
 
     state.mic.visible = layout.show_mic;
     state.mic.idle_icon = project_assets::GetIcon(EmbeddedIconId::kMicOff);

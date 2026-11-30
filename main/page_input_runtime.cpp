@@ -2,6 +2,9 @@
 
 #include "epaper_ui/toast.h"
 
+#include "feedback_service.h"
+#include "gemini_service.h"
+
 #include "dashboard_page_interactions.h"
 #include "dashboard_page_runtime.h"
 #include "details_page_interactions.h"
@@ -253,15 +256,55 @@ ButtonResult ApplySettingsActivateResult(const settings_page_interactions::Activ
     callbacks.show_home = [&result]() {
         result.footer_item = footer_runtime::FooterFocusItem::kHome;
     };
+    // Footer Settings jumps to the Settings root (ShowSettingsScreen resets to the root).
+    callbacks.show_settings_root = [&result]() {
+        result.footer_item = footer_runtime::FooterFocusItem::kSettings;
+    };
+    callbacks.navigate_back = [&result]() {
+        result.navigate_back = true;
+    };
+    // Sub-pages are sections of the one Settings screen: request the section, then re-show the
+    // screen through the footer's Settings route (full refresh, focus reset, footer sync).
+    callbacks.open_section = [&result](SettingsSection section) {
+        settings_page_runtime::RequestSection(section);
+        result.footer_item = footer_runtime::FooterFocusItem::kSettings;
+    };
     callbacks.show_wifi = [&result]() {
         result.footer_item = footer_runtime::FooterFocusItem::kWifi;
     };
     callbacks.show_time = [&result]() {
         result.footer_item = footer_runtime::FooterFocusItem::kTime;
     };
-    callbacks.force_refresh = []() {
-        ApplySettingsPageStateUpdate(display_service::RefreshMode::kFull);
+    callbacks.toggle_sounds = []() {
+        // Same NVS audio/muted switch as the Home footer Mute button.
+        (void)feedback_service::SetMuted(!feedback_service::IsMuted());
+        ApplySettingsPageStateUpdate(display_service::RefreshMode::kPartial);
     };
+    callbacks.refresh = []() {
+        ApplySettingsPageStateUpdate(display_service::RefreshMode::kPartial);
+    };
+    // Gemini key page: the access point is how the key gets typed in (phone, 192.168.71.1). It
+    // is never persisted, so it is off again after a restart.
+    callbacks.turn_on_access_point = []() {
+        const wifi_service::UiState state = wifi_service::GetUiState();
+        wifi_service::SetAccessPointEnabled(!state.access_point_mode);
+    };
+    callbacks.clear_gemini_key = []() {
+        const gemini_service::SettingsSnapshot gemini = gemini_service::GetSnapshot().settings;
+        epaper_ui::ToastState toast = {};
+        toast.visible = true;
+        if (!gemini.has_stored_api_key) {
+            toast.body_text = gemini.has_sdkconfig_api_key ? "Built-in key can't be cleared"
+                                                           : "No key to clear";
+        } else {
+            const gemini_service::Result cleared = gemini_service::ClearStoredApiKey();
+            toast.body_text = cleared.success ? "Gemini key cleared" : "Couldn't clear the key";
+        }
+        (void)overlay_runtime::ShowToastForDuration(toast, 2000);
+        ApplySettingsPageStateUpdate(display_service::RefreshMode::kPartial);
+    };
+    // Same confirm dialog as a 1 s power-key press; confirming runs the verified PMIC soft-off.
+    callbacks.shut_down = []() { (void)overlay_runtime::ShowShutdownModal(); };
     callbacks.toggle_wifi = []() {
         const wifi_service::UiState state = wifi_service::GetUiState();
         wifi_service::SetWifiEnabled(!state.wifi_enabled);
@@ -1669,6 +1712,31 @@ ButtonResult HandleButtonEventForScreen(display_service::ScreenId screen,
     }
 }
 
+bool ExitActiveControlForCurrentScreen()
+{
+    switch (display_service::GetCurrentScreen()) {
+        case display_service::ScreenId::kVibeCheck:
+            return vibe_check_page_runtime::ExitFocusedCard();
+        case display_service::ScreenId::kSummarize:
+            return summarize_page_runtime::ExitActiveControl();
+        case display_service::ScreenId::kNotes:
+            return notes_page_runtime::ExitActiveControl();
+        case display_service::ScreenId::kTodos:
+            return todos_page_runtime::ExitActiveControl();
+        case display_service::ScreenId::kFollowUp:
+            return follow_up_page_runtime::ExitActiveControl();
+        case display_service::ScreenId::kDetails:
+            return details_page_runtime::ExitActiveControl();
+        case display_service::ScreenId::kWifi:
+            return ApplyWifiSecondaryActivateResult(
+                       wifi_page_runtime::SecondaryActivateFocusedItem())
+                .handled;
+        default:
+            // Home, Settings, Time, Onboarding: flat pages with no entered state.
+            return false;
+    }
+}
+
 ButtonResult HandleButtonEventForCurrentScreen(const button_service::ButtonEventInfo& event)
 {
     const display_service::ScreenId screen = display_service::GetCurrentScreen();
@@ -1685,6 +1753,25 @@ ButtonResult HandleButtonEventForCurrentScreen(const button_service::ButtonEvent
         result.handled = true;
         result.interaction_result = MakeConsumedResult(true);
         result.footer_item = footer_runtime::FooterFocusItem::kSticky;
+    }
+    // The Todos footer button is uniform across pages too (always opens Todos).
+    if (!result.handled && button_service::IsPrimaryButton(event.button) &&
+        event.event == button_service::ButtonEvent::kSingleClick &&
+        BuildFooterProjectionForScreen(screen).focused_item ==
+            footer_runtime::FooterFocusItem::kTodos) {
+        result.handled = true;
+        result.interaction_result = MakeConsumedResult(false);
+        result.footer_item = footer_runtime::FooterFocusItem::kTodos;
+    }
+    // Back chevrons on Settings' child pages (Wi-Fi network, Time setting): up one level, the
+    // same as FN double-click. app_shell owns the parent mapping.
+    if (!result.handled && button_service::IsPrimaryButton(event.button) &&
+        event.event == button_service::ButtonEvent::kSingleClick &&
+        ((screen == display_service::ScreenId::kWifi && wifi_page_runtime::IsBackFocused()) ||
+         (screen == display_service::ScreenId::kTime && time_page_runtime::IsBackFocused()))) {
+        result.handled = true;
+        result.interaction_result = MakeConsumedResult(true);
+        result.navigate_back = true;
     }
     // The Mute footer button (dashboard only) is handled the same way. No click here: the
     // footer handler plays its cue after toggling, so muting is silent and unmuting clicks.

@@ -7,7 +7,6 @@ namespace {
 using page_navigation::NavigationItemRole;
 
 constexpr int kScrollStepPercent = 10;
-constexpr const char* kConnectToGeminiMessage = "Connect to Gemini for summaries";
 constexpr const char* kEmptyStateMessage = "Summarize your thoughts";
 
 }  // namespace
@@ -122,7 +121,7 @@ bool SummarizePageCoordinator::SelectSegment(int index)
 }
 
 epaper_ui::SummarizePageState SummarizePageCoordinator::BuildState(
-    bool gemini_ready, const summary_service::Snapshot& summary_snapshot) const
+    bool busy, const std::string& hint, const summary_service::Snapshot& summary_snapshot) const
 {
     epaper_ui::SummarizePageState state = {};
     state.navigation_focus_index = focus_.index();
@@ -136,14 +135,14 @@ epaper_ui::SummarizePageState SummarizePageCoordinator::BuildState(
 
     state.scroll_container.content_text = BuildContentText(summary_snapshot);
     state.scroll_container.empty_state_message =
-        BuildEmptyStateMessage(gemini_ready, summary_snapshot);
+        BuildEmptyStateMessage(hint, summary_snapshot);
     state.scroll_container.focused =
         IsRoleFocused(NavigationItemRole::kSummarizePageScrollContainer) || scroll_container_active_;
     state.scroll_container.active = scroll_container_active_;
     state.scroll_container.scroll_position_percent =
         scroll_position_percent_[static_cast<size_t>(selected_segment_index_)];
 
-    state.get_summary_button.label_text = "Get summary";
+    state.get_summary_button.label_text = busy ? "Summarizing..." : "Get summary";
     state.get_summary_button.selected =
         IsRoleFocused(NavigationItemRole::kSummarizePageGetSummaryButton);
     return state;
@@ -159,7 +158,7 @@ std::string SummarizePageCoordinator::BuildContentText(
 }
 
 std::string SummarizePageCoordinator::BuildEmptyStateMessage(
-    bool gemini_ready, const summary_service::Snapshot& summary_snapshot) const
+    const std::string& hint, const summary_service::Snapshot& summary_snapshot) const
 {
     if (selected_segment_index_ == 0 && summary_snapshot.notes.available) {
         return {};
@@ -167,8 +166,5 @@ std::string SummarizePageCoordinator::BuildEmptyStateMessage(
     if (selected_segment_index_ == 1 && summary_snapshot.todos.available) {
         return {};
     }
-    if (!gemini_ready) {
-        return kConnectToGeminiMessage;
-    }
-    return kEmptyStateMessage;
+    return hint.empty() ? std::string(kEmptyStateMessage) : hint;
 }

@@ -28,6 +28,8 @@ wifi_page_interactions::SecondaryActivateResult SecondaryActivateFocusedItem();
 footer_runtime::ProjectionState BuildFooterProjectionState();
 page_actions::FocusUpdateOutcome FocusFooterItem(footer_runtime::FooterFocusItem item);
 void ResetFocus();
+// True when the title's back chevron has focus.
+bool IsBackFocused();
 esp_err_t SyncFromService(bool request_refresh_if_active);
 
 }  // namespace wifi_page_runtime

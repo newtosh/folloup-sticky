@@ -7,7 +7,7 @@ using page_navigation::NavigationItemRole;
 
 }  // namespace
 
-ActivateResult HandlePrimaryActivate(SummarizePageCoordinator& coordinator, bool gemini_ready)
+ActivateResult HandlePrimaryActivate(SummarizePageCoordinator& coordinator)
 {
     ActivateResult result = {};
     result.handled = true;
@@ -29,11 +29,6 @@ ActivateResult HandlePrimaryActivate(SummarizePageCoordinator& coordinator, bool
     }
 
     if (coordinator.IsRoleFocused(NavigationItemRole::kSummarizePageGetSummaryButton)) {
-        if (!gemini_ready) {
-            // Inline hint already tells the user to connect Gemini; the tap is a no-op.
-            result.play_activate_cue = false;
-            return result;
-        }
         result.intent = coordinator.selected_segment_index() == 0
                             ? ActivateIntent::kRequestNotesSummary
                             : ActivateIntent::kRequestTodosSummary;

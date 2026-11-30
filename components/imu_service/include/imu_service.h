@@ -21,6 +21,8 @@ esp_err_t Init();
 bool IsInitialized();
 esp_err_t ReadSample(ImuSample* out_sample);
 void LogDebugStatus();
+// Stops sampling and puts the QMI8658 in power-down. IsInitialized() is false afterwards.
+esp_err_t PowerDown();
 
 }  // namespace imu_service
 

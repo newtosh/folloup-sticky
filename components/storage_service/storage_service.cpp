@@ -885,6 +885,35 @@ esp_err_t RequestExitUsbMode()
     return QueueRequest(Operation::kExitUsbMode);
 }
 
+esp_err_t UnmountForShutdown()
+{
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (IsUsbModeActive()) {
+        // TinyUSB owns the card; the host has to eject it. Power-off will cut it anyway.
+        ESP_LOGW(kTag, "Shutdown unmount skipped: SD is in USB mass-storage mode");
+        return ESP_ERR_INVALID_STATE;
+    }
+    // Let an in-flight recording / archive write finish its FAT update first.
+    const int64_t deadline_us = esp_timer_get_time() + 3000 * 1000;
+    while (IsWriteBusy() && esp_timer_get_time() < deadline_us) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    const bool still_busy = IsWriteBusy();
+    {
+        std::lock_guard<std::mutex> card_lock(s_card_mutex);
+        SdCard& card = Card();
+        const bool was_mounted = card.IsMounted();
+        card.Unmount();
+        std::lock_guard<std::mutex> state_lock(s_state_mutex);
+        s_snapshot.mounted = false;
+        ESP_LOGI(kTag, "Shutdown unmount: was_mounted=%d write_busy_at_deadline=%d",
+                 was_mounted ? 1 : 0, still_busy ? 1 : 0);
+    }
+    return ESP_OK;
+}
+
 bool IsUsbModeActive()
 {
     std::lock_guard<std::mutex> lock(s_state_mutex);

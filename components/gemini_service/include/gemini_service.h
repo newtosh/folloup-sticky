@@ -99,6 +99,17 @@ struct TranscriptionResult {
     uint64_t total_elapsed_ms = 0;
 };
 
+// The most recent failed Gemini call of any kind (auth, text, tokens, transcription): what went
+// wrong and when, for /api/status. Transport failures carry the esp-tls detail, e.g.
+// "ESP_ERR_HTTP_CONNECT / ESP_ERR_ESP_TLS_CANNOT_RESOLVE_HOSTNAME" for a DNS failure.
+struct LastFailure {
+    uint32_t count = 0;         // failures since boot
+    uint32_t at_ms = 0;         // uptime of the latest one (0 = none yet)
+    int http_status = 0;
+    char code[32] = {};         // "transport_error", "http_error", an API status like "PERMISSION_DENIED"
+    char detail[96] = {};
+};
+
 using EventHandler = void (*)(const Event& event, void* context);
 
 esp_err_t Init();
@@ -117,6 +128,15 @@ TextResult GenerateText(const std::string& prompt);
 TokenCountResult CountTokens(const std::string& prompt);
 TranscriptionResult Transcribe(const recording_service::RecordedClip& clip);
 bool BeginAuthentication();
+// Re-run the key check if Gemini isn't ready but could be (key set, network up, nothing in
+// flight). An auth that failed on a transport error (DNS, TLS) is otherwise only retried on the
+// next network change. Rate-limited to one start per 10 s. Returns true if a check started.
+bool RetryAuthenticationIfIdle();
+LastFailure GetLastFailure();
+// True when the detail of a transport failure says the host name didn't resolve.
+bool IsDnsFailure(const LastFailure& failure);
+// True when TLS setup failed for lack of memory (mbedtls_ssl_setup -0x7F00).
+bool IsTlsMemoryFailure(const LastFailure& failure);
 void SetNetworkState(bool connected, bool access_point_mode);
 void RegisterPortalRoutes(httpd_handle_t server);
 

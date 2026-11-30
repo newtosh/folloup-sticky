@@ -3,11 +3,17 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "button_input_runtime.h"
+#include "cJSON.h"
+#include "epaper_ui/power_screen.h"
+#include "esp_app_desc.h"
+#include "esp_system.h"
+#include "playback_service.h"
 #include "button_service.h"
 #include "device_sleep_service.h"
 #include "device_sleep_runtime.h"
@@ -21,14 +27,17 @@
 #include "footer_runtime.h"
 #include "followup_task_config.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "gemini_service.h"
+#include "log_capture.h"
 #include "imu_service.h"
 #include "input_focus_runtime.h"
 #include "input_runtime_setup.h"
 #include "lock_screen_runtime.h"
 #include "overlay_runtime.h"
 #include "page_input_runtime.h"
+#include "portal_net.h"
 #include "power_key_runtime.h"
 #include "power_service.h"
 #include "project_assets.h"
@@ -49,6 +58,7 @@
 #include "timezone_service.h"
 #include "transcription_service.h"
 #include "ui_refresh_runtime.h"
+#include "waveshare_board.h"
 #include "wifi_service.h"
 #include "dashboard_page_runtime.h"
 #include "recording_archive_service.h"
@@ -66,12 +76,25 @@ constexpr uint32_t kAutoSleepDisplaySleepTimeoutSeconds =
     CONFIG_FOLLOWUP_AUTO_SLEEP_DISPLAY_SLEEP_TIMEOUT_SECONDS;
 constexpr uint32_t kAutoSleepLightSleepTimeoutSeconds =
     CONFIG_FOLLOWUP_AUTO_SLEEP_LIGHT_SLEEP_TIMEOUT_SECONDS;
-constexpr uint32_t kShutdownTaskStackWords = 3072;
+// The power task (shutdown + dialog idle timeout) runs on a PSRAM stack: it draws the power
+// screen synchronously and does no flash writes, and internal RAM is tight (Issue #3).
+constexpr uint32_t kShutdownTaskStackBytes = 8192;
 constexpr TickType_t kPowerButtonReleaseSettleDelay = pdMS_TO_TICKS(500);
+// Dialogs nobody answers are cancelled after this long, so they can't hold off sleep.
+constexpr uint32_t kOverlayIdleTimeoutMs = 30 * 1000;
+constexpr TickType_t kPowerTaskPollPeriod = pdMS_TO_TICKS(1000);
+constexpr TickType_t kUnplugPollPeriod = pdMS_TO_TICKS(250);
 
 TaskHandle_t s_shutdown_task = nullptr;
+// True from the moment shutdown teardown starts. While the board waits for USB to be
+// unplugged, any button or power-key press cancels by restarting (the services are gone).
+std::atomic<bool> s_shutdown_teardown_started{false};
 std::atomic<bool> s_startup_complete = false;
 std::atomic<bool> s_gemini_ready = false;
+// Internal heap free at "startup complete", for /api/status: comparing it with the live int_free
+// over uptime shows whether internal RAM drifts down (a leak) or only dips during requests.
+std::atomic<uint32_t> s_boot_internal_free{0};
+
 std::mutex s_recording_session_feedback_mutex;
 recording_session_service::Phase s_last_recording_session_feedback_phase =
     recording_session_service::Phase::kIdle;
@@ -160,16 +183,19 @@ footer_runtime::LayoutState FooterLayoutForScreen(display_service::ScreenId scre
 {
     footer_runtime::LayoutState layout = {};
     layout.visible = true;
-    layout.show_settings = true;
-    layout.show_wifi = true;
-    layout.show_time = true;
+    // Footer order left -> right: Home, Todos, Sticky, Settings, Mute (global_footer.cpp).
+    // Time and Wi-Fi moved into Settings (Time & sleep, Wi-Fi & AP); Notes stays on the Home menu.
     // Home button is always visible, including on the home screen itself (tapping it
     // there does a full-screen refresh via HandleFooterActivate -> ShowHomeScreen(kFull)).
     layout.show_home = true;
-    // Sticky button sits left of Home; it opens the follow-up sticky-note overlay from any page.
+    layout.show_todos = true;
+    // Sticky opens the follow-up sticky-note overlay from any page.
     layout.show_sticky = true;
-    // Mute toggle sits right of Home on the dashboard only (the other pages' navigation models
-    // have no Mute slot).
+    layout.show_settings = true;
+    layout.show_wifi = false;
+    layout.show_time = false;
+    // Mute toggle sits right of Settings on the dashboard only (the other pages' navigation
+    // models have no Mute slot).
     layout.show_mute = screen == display_service::ScreenId::kHome;
     layout.show_mic = true;
     return layout;
@@ -358,7 +384,7 @@ esp_err_t ShowFollowUpScreen(display_service::RefreshMode refresh_mode)
 constexpr const char* kOnboardingNvsNamespace = "app_state";
 constexpr const char* kOnboardingNvsKey = "onboarded";
 
-// True while onboarding was opened via the Settings "Manual" button (as opposed to first boot). In
+// True while onboarding was opened via Settings > About & help > "Show tutorial" (as opposed to first boot). In
 // that mode dismissal returns to Settings and does NOT touch the "onboarded" flag.
 bool s_onboarding_from_settings = false;
 
@@ -405,7 +431,7 @@ esp_err_t ShowOnboardingScreen(display_service::RefreshMode refresh_mode)
                                              "show_onboarding_screen");
 }
 
-// Open onboarding from the Settings "Manual" button, deferred out of input dispatch. Does not touch
+// Open onboarding from Settings > About & help > "Show tutorial", deferred out of input dispatch. Does not touch
 // the "onboarded" flag; dismissal returns to Settings (see HandleOnboardingDismissIfRequested).
 void ShowOnboardingFromSettingsIfRequested()
 {
@@ -428,6 +454,7 @@ void HandleOnboardingDismissIfRequested()
     }
     if (s_onboarding_from_settings) {
         s_onboarding_from_settings = false;
+        settings_page_runtime::RequestSection(SettingsSection::kAbout, SettingsAction::kShowTutorial);
         const esp_err_t err = ShowSettingsScreen(display_service::RefreshMode::kFull);
         if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
             ESP_LOGW(kTag, "Onboarding dismiss -> settings failed: %s", esp_err_to_name(err));
@@ -487,11 +514,22 @@ void ShowDetailsScreenIfRequested()
 }
 
 // Return from the Details page to whichever page opened it.
+esp_err_t ShowDetailsSourceScreen();
+
 void HandleDetailsBackIfRequested()
 {
     if (!details_page_runtime::ConsumePendingBack()) {
         return;
     }
+    const esp_err_t err = ShowDetailsSourceScreen();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(kTag, "Details back navigation failed: %s", esp_err_to_name(err));
+    }
+}
+
+// The list page Details was opened from (Home if unknown).
+esp_err_t ShowDetailsSourceScreen()
+{
     esp_err_t err = ESP_OK;
     switch (details_page_runtime::SourcePage()) {
         case DetailsPageSource::kNotes:
@@ -507,9 +545,7 @@ void HandleDetailsBackIfRequested()
             err = ShowHomeScreen(display_service::RefreshMode::kFull);
             break;
     }
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGW(kTag, "Details back navigation failed: %s", esp_err_to_name(err));
-    }
+    return err;
 }
 
 esp_err_t ShowWifiScreen(display_service::RefreshMode refresh_mode)
@@ -653,6 +689,11 @@ app_interaction::InputResult HandleFooterActivate(footer_runtime::FooterFocusIte
             result.play_feedback = true;
             result.feedback_cue = app_interaction::FeedbackCue::kClick;
             err = ShowTimeScreen(display_service::RefreshMode::kFull);
+            break;
+        case footer_runtime::FooterFocusItem::kTodos:
+            result.play_feedback = true;
+            result.feedback_cue = app_interaction::FeedbackCue::kClick;
+            err = ShowTodosScreen(display_service::RefreshMode::kFull);
             break;
         case footer_runtime::FooterFocusItem::kSticky:
             // Opens the follow-up sticky overlay (or a nudge toast). The overlay owns its own
@@ -1016,10 +1057,12 @@ void HandleSummaryEvent(const summary_service::Event& event, void*)
                 BuildToast(request.status_message.c_str(), EmbeddedIconId::kCheck), 2500);
             break;
         case summary_service::RequestPhase::kFailed: {
-            const char* text =
-                request.status_message.empty() ? "Summary failed" : request.status_message.c_str();
-            err = overlay_runtime::ShowToastForDuration(BuildToast(text, EmbeddedIconId::kClose),
-                                                        2500);
+            // Say why (no transcribed notes, DNS, quota, ...), not just "Unable to summarize".
+            const std::string text = summarize_page_runtime::SummaryFailureText(request);
+            ESP_LOGW(kTag, "Summary failed: code=%s message=%s -> \"%s\"",
+                     request.error_code.c_str(), request.error_message.c_str(), text.c_str());
+            err = overlay_runtime::ShowToastForDuration(
+                BuildToast(text.c_str(), EmbeddedIconId::kClose), 3000);
             break;
         }
         case summary_service::RequestPhase::kIdle:
@@ -1171,6 +1214,7 @@ void RegisterWifiBackendRoutes(httpd_handle_t server, void*)
 {
     timezone_service::RegisterPortalRoutes(server);
     gemini_service::RegisterPortalRoutes(server);
+    log_capture::RegisterPortalRoutes(server);
 }
 
 void HandleGeminiEvent(const gemini_service::Event& event, void*)
@@ -1204,6 +1248,21 @@ void HandleGeminiEvent(const gemini_service::Event& event, void*)
     if (status_bar_err != ESP_OK && status_bar_err != ESP_ERR_INVALID_STATE) {
         ESP_LOGW(kTag, "Status bar update after Gemini event failed: %s",
                  esp_err_to_name(status_bar_err));
+    }
+    // A summary waiting on the key check starts (or reports the failure); the Summarize page's
+    // hint line follows Gemini's state.
+    summarize_page_runtime::OnGeminiStateChanged(event.snapshot);
+    if (s_startup_complete.load(std::memory_order_relaxed) &&
+        ScreenActiveForRefresh(display_service::ScreenId::kSummarize)) {
+        (void)summarize_page_runtime::UpdateDisplayStateAndRequestRefresh(
+            display_service::RefreshMode::kPartial);
+    }
+
+    // Settings > Gemini key shows the key status: follow a key saved from the portal or cleared
+    // on the device. Off-screen the page gathers fresh values when it is next shown.
+    if (s_startup_complete.load(std::memory_order_relaxed) &&
+        ScreenActiveForRefresh(display_service::ScreenId::kSettings)) {
+        (void)SyncSettingsPageState(true);
     }
 }
 
@@ -1247,11 +1306,138 @@ void HandleWifiEvent(const wifi_service::Event& event, void*)
     (void)SyncWifiPageState(true);
 }
 
+// Up one page level from `screen`; shared by FN double-click and the on-screen back chevrons.
+// Settings sub-page -> Settings root; Wi-Fi network -> Settings > Wi-Fi & AP; Time setting ->
+// Settings > Time & sleep; Details -> the list it came from; tutorial opened from Settings ->
+// Settings > About & help; everything else (Settings root included) -> Home.
+void ShowParentScreen(display_service::ScreenId screen, const char* source)
+{
+    esp_err_t err = ESP_OK;
+    if (screen == display_service::ScreenId::kDetails) {
+        ESP_LOGI(kTag, "%s: Details -> source page", source);
+        err = ShowDetailsSourceScreen();
+    } else if (screen == display_service::ScreenId::kOnboarding && s_onboarding_from_settings) {
+        ESP_LOGI(kTag, "%s: Onboarding -> Settings > About & help", source);
+        s_onboarding_from_settings = false;
+        settings_page_runtime::RequestSection(SettingsSection::kAbout, SettingsAction::kShowTutorial);
+        err = ShowSettingsScreen(display_service::RefreshMode::kFull);
+    } else if (screen == display_service::ScreenId::kWifi) {
+        ESP_LOGI(kTag, "%s: Wi-Fi network -> Settings > Wi-Fi & AP", source);
+        settings_page_runtime::RequestSection(SettingsSection::kConnect,
+                                              SettingsAction::kOpenWifiNetwork);
+        err = ShowSettingsScreen(display_service::RefreshMode::kFull);
+    } else if (screen == display_service::ScreenId::kTime) {
+        ESP_LOGI(kTag, "%s: Time setting -> Settings > Time & sleep", source);
+        settings_page_runtime::RequestSection(SettingsSection::kTimeSleep,
+                                              SettingsAction::kOpenTimeSetting);
+        err = ShowSettingsScreen(display_service::RefreshMode::kFull);
+    } else if (screen == display_service::ScreenId::kSettings &&
+               settings_page_runtime::RequestParentSection()) {
+        ESP_LOGI(kTag, "%s: Settings sub-page -> Settings", source);
+        err = ShowSettingsScreen(display_service::RefreshMode::kFull);
+    } else {
+        if (screen == display_service::ScreenId::kOnboarding) {
+            // First-run onboarding: leaving it is the same as finishing it.
+            MarkOnboardingViewed();
+        }
+        ESP_LOGI(kTag, "%s: screen=%d -> Home", source, static_cast<int>(screen));
+        err = ShowHomeScreen(display_service::RefreshMode::kFull);
+    }
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(kTag, "%s navigation failed: %s", source, esp_err_to_name(err));
+    }
+}
+
+// FN double-click = "back one level". Skipped while recording/saving, during playback, with
+// a dialog open (select list, keyboard, confirm/storage card; those consume input before
+// this runs, checked again here), or on the lock screen (backing out would bypass the lock).
+// Returns the skip reason, or nullptr when the gesture may run.
+const char* FunctionDoubleClickBackSkipReason(bool allow_sticky_overlay)
+{
+    if (recording_service::IsInitialized()) {
+        const recording_service::UiState recording = recording_service::GetUiState();
+        if (recording.armed || recording.recording || recording.saving || recording.exporting) {
+            return "recording";
+        }
+    }
+    if (playback_service::IsPlaying()) {
+        return "playback";
+    }
+    if (lock_screen_runtime::IsActive()) {
+        return "lock screen";
+    }
+    if (overlay_runtime::IsInputCaptured() &&
+        !(allow_sticky_overlay && overlay_runtime::IsStickyNoteVisible() &&
+          !overlay_runtime::IsSelectModalVisible() && !overlay_runtime::IsKeyboardVisible() &&
+          !overlay_runtime::IsShutdownModalVisible() && !overlay_runtime::IsStorageModalVisible())) {
+        return "dialog open";
+    }
+    return nullptr;
+}
+
+bool IsFunctionDoubleClick(const button_service::ButtonEventInfo& event)
+{
+    return event.button == button_service::ButtonId::kFunction &&
+           event.event == button_service::ButtonEvent::kDoubleClick;
+}
+
+// The sticky-note viewer is a full-page overlay, not a dialog, so it takes part in "back":
+// first leave transcript scroll, then close it. Runs ahead of overlay input dispatch (which
+// would otherwise swallow the event). Returns true when consumed.
+bool HandleFunctionDoubleClickStickyBack()
+{
+    if (!overlay_runtime::IsStickyNoteVisible()) {
+        return false;
+    }
+    const char* skip = FunctionDoubleClickBackSkipReason(true);
+    if (skip != nullptr) {
+        ESP_LOGI(kTag, "FN double-click back skipped: %s", skip);
+        return false;
+    }
+    if (overlay_runtime::StickyNoteBack()) {
+        PlayFeedback(feedback_service::FeedbackEvent::kButtonDoubleClick);
+        return true;
+    }
+    return false;
+}
+
+// Levels, innermost first: entered row/card/scroll/network list -> page top level ->
+// parent page (ShowParentScreen) -> ... -> Home. On Home it does nothing. Repeated
+// double-clicks therefore always reach Home.
+bool HandleFunctionDoubleClickBack()
+{
+    const char* skip = FunctionDoubleClickBackSkipReason(false);
+    if (skip != nullptr) {
+        ESP_LOGI(kTag, "FN double-click back skipped: %s", skip);
+        return false;
+    }
+    const display_service::ScreenId screen = display_service::GetCurrentScreen();
+    if (screen == display_service::ScreenId::kHome) {
+        ESP_LOGI(kTag, "FN double-click back: already home");
+        return true;
+    }
+    if (page_input_runtime::ExitActiveControlForCurrentScreen()) {
+        ESP_LOGI(kTag, "FN double-click back: left entered control on screen=%d",
+                 static_cast<int>(screen));
+        PlayFeedback(feedback_service::FeedbackEvent::kButtonDoubleClick);
+        return true;
+    }
+
+    PlayFeedback(feedback_service::FeedbackEvent::kButtonDoubleClick);
+    ShowParentScreen(screen, "FN double-click back");
+    return true;
+}
+
 void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
 {
     ESP_LOGI(kTag, "Button intent: button=%s event=%s pressed_ms=%lu",
              ButtonIdName(event.button), ButtonEventName(event.event),
              static_cast<unsigned long>(event.pressed_ms));
+
+    if (IsFunctionDoubleClick(event) && HandleFunctionDoubleClickStickyBack()) {
+        device_sleep_runtime::NotifyUserActivity();
+        return;
+    }
 
     const app_interaction::InputResult overlay_result =
         input_focus_runtime::HandleButtonEvent(event);
@@ -1321,6 +1507,13 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
         return;
     }
 
+    // Global: FN double-click goes back one level from any page, ahead of the page handlers.
+    if (IsFunctionDoubleClick(event)) {
+        if (HandleFunctionDoubleClickBack()) {
+            return;
+        }
+    }
+
     // The ACTION press/hold gesture (arm on press-down, start on long-press,
     // stop/cancel on release) is a global recording control, so it must be
     // evaluated before per-screen page input. Taps (single/double click) fall
@@ -1356,6 +1549,9 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
                 HandleFooterActivate(page_button_result.footer_item, nullptr);
             PlayInteractionFeedback(footer_result);
         }
+        if (page_button_result.navigate_back) {
+            ShowParentScreen(display_service::GetCurrentScreen(), "Back chevron");
+        }
         HandleDetailsBackIfRequested();
         HandleOnboardingDismissIfRequested();
         ShowOnboardingFromSettingsIfRequested();
@@ -1372,8 +1568,9 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
             // lock-screen refresh, making the keys feel live behind the lock.
             break;
         case button_service::ButtonEvent::kDoubleClick:
-            // FN has no double-click action: lock/unlock moved to the PMIC power key
-            // (HandlePowerKeyInterrupt). DOWN is excluded because holding it is the
+            // FN double-click ("back one level") is handled globally above; it only lands
+            // here when skipped (recording, playback, dialog, lock screen). Lock/unlock lives
+            // on the PMIC power key (HandlePowerKeyInterrupt). DOWN is excluded because holding it is the
             // app-wide "exit an entered UI" gesture and the per-screen page input owns
             // its cue. Everything else just plays the double-click cue.
             if (event.button != button_service::ButtonId::kDown) {
@@ -1397,6 +1594,11 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
 // hands us a decoded press.
 void HandlePowerKeyPress(power_key_runtime::Press press, void*)
 {
+    if (s_shutdown_teardown_started.load()) {
+        ESP_LOGW(kTag, "Power key during shutdown teardown: cancelling by restart");
+        vTaskDelay(pdMS_TO_TICKS(50));
+        esp_restart();
+    }
     if (press == power_key_runtime::Press::kLong) {
         if constexpr (!kEnablePowerButtonShutdown) {
             ESP_LOGW(kTag, "Power key long press ignored; shutdown is disabled");
@@ -1437,6 +1639,11 @@ void HandlePowerKeyPress(power_key_runtime::Press press, void*)
 
 void HandleButtonEvent(const button_service::ButtonEventInfo& event, void*)
 {
+    if (s_shutdown_teardown_started.load()) {
+        ESP_LOGW(kTag, "Button during shutdown teardown: cancelling by restart");
+        vTaskDelay(pdMS_TO_TICKS(50));
+        esp_restart();
+    }
     button_input_runtime::HandleHardwareEvent(
         event,
         [](const button_service::ButtonEventInfo& dispatched_event) {
@@ -1444,38 +1651,159 @@ void HandleButtonEvent(const button_service::ButtonEventInfo& event, void*)
         });
 }
 
+// Everything that draws current or could re-wake the board once the PMIC cuts the rails.
+void TearDownForPowerOff()
+{
+    s_shutdown_teardown_started.store(true);
+    ESP_LOGW(kTag, "Power-off teardown: begin");
+    if (recording_service::IsInitialized()) {
+        const recording_service::UiState recording = recording_service::GetUiState();
+        if (recording.recording) {
+            ESP_LOGW(kTag, "Power-off teardown: finishing active recording");
+            (void)recording_service::Finish();
+        } else if (recording.armed) {
+            (void)recording_service::Cancel();
+        }
+        for (int i = 0; i < 100 && recording_service::GetUiState().saving; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+    }
+    if (playback_service::IsPlaying()) {
+        playback_service::Stop();
+    }
+
+    const bool wifi_clean = wifi_service::ShutdownForPowerOff(3000);
+    ESP_LOGI(kTag, "Power-off teardown: Wi-Fi/AP stopped (%s)", wifi_clean ? "clean" : "forced");
+
+    const esp_err_t imu_err = imu_service::PowerDown();
+    ESP_LOGI(kTag, "Power-off teardown: IMU power-down %s", esp_err_to_name(imu_err));
+
+    AudioCodec* codec = waveshare_board::GetAudioCodec();
+    if (codec != nullptr) {
+        codec->EnableInput(false);
+        codec->EnableOutput(false);
+        vTaskDelay(pdMS_TO_TICKS(100));  // let an in-flight I2S read/write return
+        codec->Shutdown();               // mutes, closes the ES8311 and drops the amp enable
+    }
+    ESP_LOGI(kTag, "Power-off teardown: codec + amp off");
+
+    const esp_err_t sd_err = storage_service::UnmountForShutdown();
+    ESP_LOGI(kTag, "Power-off teardown: SD unmount %s", esp_err_to_name(sd_err));
+    power_service::StopTelemetryForShutdown();
+    ESP_LOGW(kTag, "Power-off teardown: done");
+}
+
+void ShowPowerScreenOrLog(epaper_ui::PowerScreenKind kind)
+{
+    const esp_err_t err = display_service::ShowPowerScreen(kind);
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "Power screen draw failed: %s", esp_err_to_name(err));
+    }
+}
+
+// Shutdown confirmed. On battery: "Powered off" screen, teardown, verified PMIC power-off.
+// On USB (the PMIC won't cut the rails while VBUS is up): "Unplug to finish", teardown, then
+// wait for VBUS to go away and power off. Never returns.
+[[noreturn]] void RunConfirmedShutdown()
+{
+    ESP_LOGW(kTag, "Shutdown request accepted; waiting for power button release settle");
+    PlayFeedback(feedback_service::FeedbackEvent::kShutdown);
+    vTaskDelay(kPowerButtonReleaseSettleDelay);
+
+    const bool usb = power_service::IsUsbPowerPresentNow();
+    ESP_LOGW(kTag, "Shutdown: power source=%s", usb ? "USB" : "battery");
+    ShowPowerScreenOrLog(usb ? epaper_ui::PowerScreenKind::kUnplugToFinish
+                             : epaper_ui::PowerScreenKind::kPoweredOff);
+    TearDownForPowerOff();
+
+    bool showing_powered_off = !usb;
+    while (true) {
+        if (power_service::IsUsbPowerPresentNow()) {
+            if (showing_powered_off) {
+                ShowPowerScreenOrLog(epaper_ui::PowerScreenKind::kUnplugToFinish);
+                showing_powered_off = false;
+            }
+            ESP_LOGW(kTag, "Shutdown: waiting for USB unplug (any button cancels)");
+            while (power_service::IsUsbPowerPresentNow()) {
+                vTaskDelay(kUnplugPollPeriod);
+            }
+            ESP_LOGW(kTag, "Shutdown: USB unplugged; powering off");
+        }
+        if (!showing_powered_off) {
+            ShowPowerScreenOrLog(epaper_ui::PowerScreenKind::kPoweredOff);
+            showing_powered_off = true;
+        }
+        const esp_err_t err = power_service::PowerOffVerified(3);
+        if (err == ESP_ERR_INVALID_STATE) {
+            continue;  // USB came back between the check and the write
+        }
+        // Every write was ignored on battery. Say so on screen; the 6 s hold still works.
+        ShowPowerScreenOrLog(epaper_ui::PowerScreenKind::kPowerOffFailed);
+        showing_powered_off = false;
+        while (!power_service::IsUsbPowerPresentNow()) {
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            if (power_service::PowerOffVerified(1) != ESP_FAIL) {
+                break;
+            }
+        }
+    }
+}
+
 void ShutdownTask(void*)
 {
     while (true) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        ESP_LOGW(kTag, "Shutdown request accepted; waiting for power button release settle");
-        PlayFeedback(feedback_service::FeedbackEvent::kShutdown);
-        vTaskDelay(kPowerButtonReleaseSettleDelay);
-        status_bar_runtime::SetShutdownIndicatorVisible(true);
-        const esp_err_t status_bar_err = status_bar_runtime::UpdateDisplayStateAndRefreshNow(
-            display_service::RefreshMode::kPartial);
-        if (status_bar_err != ESP_OK && status_bar_err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(kTag, "Shutdown indicator refresh failed: %s",
-                     esp_err_to_name(status_bar_err));
+        if (ulTaskNotifyTake(pdTRUE, kPowerTaskPollPeriod) > 0) {
+            RunConfirmedShutdown();
         }
-        ESP_LOGW(kTag, "Power button release settled; releasing power hold");
-        const esp_err_t err = power_service::RequestShutdown();
-        if (err != ESP_OK) {
-            overlay_runtime::SetShutdownRequestInProgress(false);
-            status_bar_runtime::SetShutdownIndicatorVisible(false);
-            const esp_err_t clear_err =
-                status_bar_runtime::UpdateDisplayStateAndRequestRefresh(
-                    display_service::RefreshMode::kPartial);
-            if (clear_err != ESP_OK && clear_err != ESP_ERR_INVALID_STATE) {
-                ESP_LOGW(kTag, "Shutdown indicator clear failed: %s",
-                         esp_err_to_name(clear_err));
-            }
-            ESP_LOGW(kTag, "Shutdown request failed: %s", esp_err_to_name(err));
-        } else {
-            overlay_runtime::SetShutdownRequestInProgress(false);
-            ESP_LOGW(kTag, "Shutdown request returned; board may still be powered");
-        }
+        (void)overlay_runtime::DismissIdleOverlays(kOverlayIdleTimeoutMs);
     }
+}
+
+void DecorateStatusJson(cJSON* root, void*)
+{
+    // Build identifier: same version string as Settings > About & help > Firmware.
+    const esp_app_desc_t* app = esp_app_get_description();
+    cJSON_AddStringToObject(root, "build", app != nullptr ? app->version : "unknown");
+    cJSON_AddStringToObject(root, "build_branch", FOLLOUP_BUILD_BRANCH);
+    if (app != nullptr) {
+        char built[40] = {};
+        std::snprintf(built, sizeof(built), "%s %s", app->date, app->time);
+        cJSON_AddStringToObject(root, "build_time", built);
+    }
+#if CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC
+    cJSON_AddStringToObject(root, "tls_alloc", "psram");
+#else
+    cJSON_AddStringToObject(root, "tls_alloc", "internal");
+#endif
+
+    // Heap: the same one-line summary as the portal heartbeat (incl. the task whose allocation
+    // failed last), plus the startup baseline to compare int_free against.
+    char heap[256];
+    portal_net::FormatHeap(heap, sizeof(heap));
+    cJSON_AddStringToObject(root, "heap", heap);
+    cJSON_AddNumberToObject(root, "int_free_at_boot",
+                            s_boot_internal_free.load(std::memory_order_relaxed));
+
+    // Gemini: readiness and the last failed call (any of auth / summary / transcription).
+    const gemini_service::Snapshot gemini = gemini_service::GetSnapshot();
+    const gemini_service::LastFailure failure = gemini_service::GetLastFailure();
+    cJSON_AddBoolToObject(root, "gemini_ready", gemini.runtime.ready);
+    cJSON_AddBoolToObject(root, "gemini_auth_checked", gemini.runtime.auth_checked);
+    cJSON_AddStringToObject(root, "gemini_last_error", failure.code);
+    cJSON_AddStringToObject(root, "gemini_last_error_detail", failure.detail);
+    cJSON_AddNumberToObject(root, "gemini_last_error_http", failure.http_status);
+    cJSON_AddNumberToObject(root, "gemini_last_error_ms", failure.at_ms);
+    cJSON_AddNumberToObject(root, "gemini_error_count", failure.count);
+
+    const power_service::PmicPowerReason reason = power_service::GetPmicPowerReason();
+    cJSON* pmic = cJSON_AddObjectToObject(root, "pmic");
+    if (pmic == nullptr) {
+        return;
+    }
+    cJSON_AddNumberToObject(pmic, "power_on_raw", reason.on_raw);
+    cJSON_AddStringToObject(pmic, "power_on_source", reason.on_text);
+    cJSON_AddNumberToObject(pmic, "last_power_off_raw", reason.off_raw);
+    cJSON_AddStringToObject(pmic, "last_power_off_source", reason.off_text);
 }
 
 void StartShutdownTask()
@@ -1484,14 +1812,15 @@ void StartShutdownTask()
         return;
     }
 
-    const BaseType_t created = xTaskCreatePinnedToCore(
+    const BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
         ShutdownTask,
         "app_shutdown",
-        kShutdownTaskStackWords,
+        kShutdownTaskStackBytes,
         nullptr,
         followup_task_config::kPriorityAppShutdown,
         &s_shutdown_task,
-        followup_task_config::kAppCore);
+        followup_task_config::kAppCore,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (created != pdPASS) {
         s_shutdown_task = nullptr;
         ESP_LOGW(kTag, "Failed to create shutdown task");
@@ -1782,6 +2111,7 @@ void Run()
     InitRecordingArchiveService();
     InitGeminiService();
     InitWifiService();
+    wifi_service::SetStatusJsonDecorator(&DecorateStatusJson, nullptr);
     InitRecordingService();
     InitTranscriptionService();
     InitRecordingSessionService();
@@ -1808,6 +2138,9 @@ void Run()
     }
     s_startup_complete.store(true, std::memory_order_relaxed);
     LogBootHeap("startup complete");
+    s_boot_internal_free.store(
+        static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+        std::memory_order_relaxed);
 }
 
 }  // namespace app_shell

@@ -63,3 +63,21 @@ CONFIG_FATFS_USE_LABEL=y
 # captive DNS server plus outbound HTTPS (Gemini) need their own. At the default of 10 the
 # portal's parallel asset loads hit ENFILE in accept() (see StartConfigPortal).
 CONFIG_LWIP_MAX_SOCKETS=16
+
+# Internal RAM relief (portal TCP stall): with ~2 KB DMA-capable internal RAM free after
+# startup, every Wi-Fi RX/TX frame (each needs a ~1.6 KB internal DMA buffer) competes for
+# one free block. These two options only place Wi-Fi library hot paths in IRAM for speed;
+# turning them off returns >27 KB (Kconfig help: >10 KB + >17 KB) of shared DIRAM to the
+# heap at the cost of some Wi-Fi throughput. Delete sdkconfig after editing this file.
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+
+# Portal TCP send peak: every connection that is sending holds up to TCP_SND_BUF of
+# internal-RAM pbufs (plus the Wi-Fi driver's DMA copies of in-flight frames). 2 x MSS halves
+# that per connection. Costs upload throughput on high-latency links (e.g. Gemini uploads).
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=2880
+
+# Portal sends: when a response can't be delivered (Wi-Fi TX buffers starved), portal_net sets
+# SO_LINGER {1, 0} so the close aborts the PCB (RST) and frees its queued pbufs at once, instead
+# of the PCB retransmitting them for minutes (TCP_MAXRTX). Adds one s16 per netconn.
+CONFIG_LWIP_SO_LINGER=y

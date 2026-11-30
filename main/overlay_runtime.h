@@ -60,6 +60,12 @@ esp_err_t DismissKeyboard();
 bool MoveFocus(int delta);
 
 void SetShutdownRequestInProgress(bool in_progress);
+
+// Cancels the topmost dialog (shutdown confirm, select list, keyboard, sticky note, or an
+// informational storage card) once no overlay has been shown, changed or answered for
+// idle_timeout_ms. Progress cards (formatting, USB mass storage) are left alone. Returns
+// true when something was dismissed.
+bool DismissIdleOverlays(uint32_t idle_timeout_ms);
 bool TakePendingFeedback(app_interaction::FeedbackCue* cue);
 
 app_interaction::InputResult HandleButtonEvent(const button_service::ButtonEventInfo& event);
@@ -72,6 +78,9 @@ esp_err_t ClearToast();
 // prev/next and dismissing via Close. A no-op (returns ESP_ERR_INVALID_ARG) when `items` is empty.
 esp_err_t ShowStickyNotes(const std::vector<StickyNoteItem>& items);
 esp_err_t DismissStickyNotes();
+// FN double-click "back one level" inside the sticky-note overlay: leaves transcript scroll
+// mode if it is entered, otherwise closes the overlay. Returns true if the overlay was visible.
+bool StickyNoteBack();
 
 }  // namespace overlay_runtime
 

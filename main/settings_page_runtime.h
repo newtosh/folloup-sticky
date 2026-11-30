@@ -8,6 +8,7 @@
 #include "esp_err.h"
 #include "footer_runtime.h"
 #include "page_action_result.h"
+#include "settings_page_coordinator.h"
 #include "settings_page_interactions.h"
 
 namespace settings_page_runtime {
@@ -22,7 +23,19 @@ settings_page_interactions::ActivateResult ActivateFocusedItem();
 
 footer_runtime::ProjectionState BuildFooterProjectionState();
 page_actions::FocusUpdateOutcome FocusFooterItem(footer_runtime::FooterFocusItem item);
+
+// Shows the section asked for by the last RequestSection (once), else the Settings root.
 void ResetFocus();
+
+// The next ResetFocus (i.e. the next ShowSettingsScreen) opens `section`, focused on the row
+// that runs `focus_action` (or its first row).
+void RequestSection(SettingsSection section, SettingsAction focus_action = SettingsAction::kNone);
+
+// Back one level from the current section: requests the parent (the root, focused on the row
+// that opened this sub-page). Returns false at the root, which has no parent inside Settings.
+bool RequestParentSection();
+
+SettingsSection CurrentSection();
 
 }  // namespace settings_page_runtime
 

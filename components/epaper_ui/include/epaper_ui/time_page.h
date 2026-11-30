@@ -28,6 +28,9 @@ enum class TimePageItemId : uint8_t {
 struct TimePageState {
     int navigation_focus_index = -1;
     std::string title_text = "Time setting";
+    // Child of Settings > Time & sleep: back chevron before the title (first focus stop).
+    bool show_back = false;
+    bool back_selected = false;
     std::string manual_heading_text = "Set manual time";
     SelectInputState timezone = {};
     TimeInputState hour = {};

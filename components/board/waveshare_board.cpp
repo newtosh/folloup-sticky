@@ -73,6 +73,16 @@ void ConfigurePmicRails(Axp2101* pmic)
     pmic->SetPowerKeyPressOnTime(Axp2101::PowerKeyPressOnTime::k1S);
     pmic->SetIrqLevelTime(Axp2101::IrqLevelTime::k1S);
     pmic->SetButtonPowerOffEnabled(true);
+    // REG22: make the 6s hold a real power-off. bit1 enables "PWRON held past the off level"
+    // as a power-off source and bit0 = 0 picks power-off over restart. Both are eFuse
+    // defaults, so set them explicitly rather than trust the part.
+    const int pwroff_en_before = pmic->ReadPowerOffEnable();
+    const int pwroff_en_after = pmic->ConfigureLongPressPowerOff();
+    ESP_LOGI(kTag, "PMIC 6s power-key hold: REG22 0x%02X -> 0x%02X (%s), REG10=0x%02X",
+             pwroff_en_before & 0xFF, pwroff_en_after & 0xFF,
+             (pwroff_en_after >= 0 && (pwroff_en_after & 0x03) == 0x02) ? "power-off"
+                                                                       : "NOT CONFIRMED",
+             pmic->ReadCommonConfig() & 0xFF);
 
     // Power-key IRQs only. VBUS insert/remove is deliberately excluded: nothing consumes
     // those events, and the PMIC IRQ line is a light-sleep wake source, so enabling them

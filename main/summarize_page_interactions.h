@@ -40,9 +40,9 @@ struct ActivateCallbacks {
     std::function<void()> request_todos_summary;
 };
 
-// gemini_ready gates the Get-summary action: when Gemini isn't connected the tap is a no-op
-// (the scroll container already shows the "Connect to Gemini" hint).
-ActivateResult HandlePrimaryActivate(SummarizePageCoordinator& coordinator, bool gemini_ready);
+// Get summary always asks for a summary; summarize_page_runtime decides whether it can run and
+// says why not (toast / hint line), so a press is never silent.
+ActivateResult HandlePrimaryActivate(SummarizePageCoordinator& coordinator);
 void ApplyPrimaryActivateResult(const ActivateResult& result, const ActivateCallbacks& callbacks);
 FocusMoveResult HandleMoveFocus(SummarizePageCoordinator& coordinator, int delta);
 

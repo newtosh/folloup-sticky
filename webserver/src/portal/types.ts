@@ -13,6 +13,7 @@ export interface PortalResponse {
   ssid?: string;
   rssi?: number;
   connected?: boolean;
+  ip_address?: string;
   scan_in_progress?: boolean;
   networks?: Network[];
 }

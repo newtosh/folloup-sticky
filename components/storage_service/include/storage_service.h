@@ -84,6 +84,8 @@ esp_err_t RequestFormatSdCard();
 esp_err_t RequestEnterUsbMode();
 esp_err_t RequestExitUsbMode();
 bool IsUsbModeActive();
+// Shutdown only: waits up to 3 s for a pending write, then unmounts the card's FATFS.
+esp_err_t UnmountForShutdown();
 const char* MountPoint();
 const char* ModeName(Mode mode);
 const char* OperationName(Operation operation);

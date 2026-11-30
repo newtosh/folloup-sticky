@@ -1,6 +1,7 @@
 #ifndef DISPLAY_SERVICE_H_
 #define DISPLAY_SERVICE_H_
 
+#include "epaper_ui/power_screen.h"
 #include "epaper_ui/lock_screen.h"
 #include "epaper_ui/global_footer.h"
 #include "epaper_ui/keyboard.h"
@@ -126,6 +127,13 @@ esp_err_t EnterLightSleep();
 esp_err_t WakeDisplay();
 esp_err_t RecoverAfterLightSleep();
 bool IsRefreshInProgress();
+
+// Draws a full-screen power state (Powered off / Unplug to finish / Couldn't turn off)
+// with a full refresh, then puts the panel to sleep. From then on the display is
+// terminal: queued screen changes, wakes and refreshes are ignored until reboot, so
+// nothing can paint the old UI back over it.
+esp_err_t ShowPowerScreen(epaper_ui::PowerScreenKind kind);
+bool IsPowerScreenShown();
 
 }  // namespace display_service
 
