@@ -12,14 +12,6 @@ CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=2048
 # Note: sdkconfig.defaults only applies when no sdkconfig exists; delete sdkconfig
 # after editing this file.
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
-# mbedTLS (Gemini HTTPS) allocates from PSRAM. With internal allocation one TLS session needs a
-# contiguous ~16.7 KB IN record buffer (SSL_IN_CONTENT_LEN 16384 + overhead) plus ~4.4 KB OUT
-# and the handshake contexts; with the AP and portal up the largest free internal block is
-# 9-15 KB, so mbedtls_ssl_setup failed with MBEDTLS_ERR_SSL_ALLOC_FAILED (-0x7F00).
-# IDF's AES/SHA DMA drivers sync the cache and bounce through small internal chunks for PSRAM
-# buffers on the S3. Only this line from 2bfc150 comes back: SPIRAM_TRY_ALLOCATE_WIFI_LWIP
-# (which also forces static Wi-Fi TX buffers) stays off.
-CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 
 # Waveshare board: 16 MB QIO flash.
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y

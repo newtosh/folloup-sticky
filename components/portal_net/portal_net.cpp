@@ -38,6 +38,9 @@ std::atomic<uint32_t> s_alloc_fail_last_size{0};
 std::atomic<uint32_t> s_alloc_fail_last_caps{0};
 std::atomic<uint32_t> s_alloc_fail_max_size{0};
 std::atomic<uint32_t> s_alloc_fail_last_ms{0};
+// Name of the task whose allocation failed last ("isr" from an interrupt). Written without a lock
+// from the hook; a torn read only garbles a diagnostic string, which is always NUL-terminated.
+char s_alloc_fail_last_task[configMAX_TASK_NAME_LEN] = {};
 
 std::atomic<uint32_t> s_responses_failed{0};
 std::atomic<uint32_t> s_slow_sends{0};
@@ -61,6 +64,12 @@ void OnAllocFailed(size_t size, uint32_t caps, const char*)
     }
     s_alloc_fail_last_ms.store(static_cast<uint32_t>(esp_timer_get_time() / 1000),
                                std::memory_order_relaxed);
+    const char* task = xPortInIsrContext() ? "isr" : pcTaskGetName(nullptr);
+    size_t i = 0;
+    for (; task != nullptr && task[i] != '\0' && i + 1 < sizeof(s_alloc_fail_last_task); ++i) {
+        s_alloc_fail_last_task[i] = task[i];
+    }
+    s_alloc_fail_last_task[i] = '\0';
 }
 
 int SendNonBlocking(void*, int fd, const char* buf, size_t len)
@@ -121,7 +130,7 @@ int RobustSend(httpd_handle_t, int fd, const char* buf, size_t len, int)
     s_last_fail_total.store(static_cast<uint32_t>(stats.total), std::memory_order_relaxed);
     // Only the httpd task sends, so one static line buffer in PSRAM .bss is enough and keeps
     // this off the 4 KB httpd stack (we're already deep inside httpd_resp_send here).
-    EXT_RAM_BSS_ATTR static char heap[200];
+    EXT_RAM_BSS_ATTR static char heap[256];
     FormatHeap(heap, sizeof(heap));
     ESP_LOGW(kTag,
              "send gave up fd=%d sent=%u/%u B result=%s after %lld ms (longest wait %lld ms, "
@@ -154,7 +163,7 @@ int FormatHeap(char* out, size_t out_len)
     return std::snprintf(
         out, out_len,
         "int_free=%u int_largest=%u dma_free=%u dma_largest=%u int_min=%u psram_free=%u "
-        "alloc_fail=%lu(dma=%lu last=%luB caps=0x%lx max=%luB at=%lums)",
+        "alloc_fail=%lu(dma=%lu last=%luB caps=0x%lx max=%luB at=%lums by=%.*s)",
         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)),
@@ -166,7 +175,8 @@ int FormatHeap(char* out, size_t out_len)
         static_cast<unsigned long>(s_alloc_fail_last_size.load(std::memory_order_relaxed)),
         static_cast<unsigned long>(s_alloc_fail_last_caps.load(std::memory_order_relaxed)),
         static_cast<unsigned long>(s_alloc_fail_max_size.load(std::memory_order_relaxed)),
-        static_cast<unsigned long>(s_alloc_fail_last_ms.load(std::memory_order_relaxed)));
+        static_cast<unsigned long>(s_alloc_fail_last_ms.load(std::memory_order_relaxed)),
+        static_cast<int>(sizeof(s_alloc_fail_last_task)), s_alloc_fail_last_task);
 }
 
 SendCounters GetSendCounters()

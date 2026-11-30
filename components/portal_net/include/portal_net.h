@@ -21,7 +21,8 @@ void InstallAllocFailHook();
 esp_err_t AttachRobustSend(httpd_handle_t server, int sockfd);
 
 // Writes a one-line heap summary (no allocation):
-// "int_free=.. int_largest=.. dma_free=.. dma_largest=.. int_min=.. psram_free=.. alloc_fail=.."
+// "int_free=.. int_largest=.. dma_free=.. dma_largest=.. int_min=.. psram_free=.. alloc_fail=..
+//  (dma=.. last=..B caps=.. max=..B at=..ms by=<task>)"
 int FormatHeap(char* out, size_t out_len);
 
 struct SendCounters {

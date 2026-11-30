@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "cJSON.h"
+#include "esp_attr.h"
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
@@ -76,6 +77,48 @@ struct AuthTaskContext {
 };
 
 std::mutex s_mutex;
+
+// Last failed call, for /api/status. PSRAM (Issue #3); a spinlock because it is written from the
+// auth / summary / transcription workers and read by the httpd task.
+EXT_RAM_BSS_ATTR LastFailure s_last_failure;
+portMUX_TYPE s_last_failure_lock = portMUX_INITIALIZER_UNLOCKED;
+int64_t s_last_auth_retry_us = 0;
+
+void RecordFailure(const char* code, const char* detail, int http_status)
+{
+    LastFailure failure = {};
+    std::snprintf(failure.code, sizeof(failure.code), "%s", code != nullptr ? code : "");
+    std::snprintf(failure.detail, sizeof(failure.detail), "%s", detail != nullptr ? detail : "");
+    failure.http_status = http_status;
+    failure.at_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    taskENTER_CRITICAL(&s_last_failure_lock);
+    failure.count = s_last_failure.count + 1;
+    s_last_failure = failure;
+    taskEXIT_CRITICAL(&s_last_failure_lock);
+}
+
+// esp_http_client only reports ESP_ERR_HTTP_CONNECT; the esp-tls layer knows whether that was
+// DNS, TCP or the TLS handshake. Call before esp_http_client_cleanup().
+std::string TransportErrorText(esp_http_client_handle_t client, esp_err_t err)
+{
+    std::string text = esp_err_to_name(err);
+    int tls_code = 0;
+    int tls_flags = 0;
+    const esp_err_t tls_err =
+        client != nullptr ? esp_http_client_get_and_clear_last_tls_error(client, &tls_code, &tls_flags)
+                          : ESP_OK;
+    if (tls_err != ESP_OK) {
+        text += " / ";
+        text += esp_err_to_name(tls_err);
+        if (tls_code != 0) {
+            char code[24] = {};
+            std::snprintf(code, sizeof(code), " (-0x%04X)", static_cast<unsigned>(-tls_code));
+            text += code;
+        }
+    }
+    RecordFailure("transport_error", text.c_str(), 0);
+    return text;
+}
 EventHandler s_event_handler = nullptr;
 void* s_event_context = nullptr;
 bool s_initialized = false;
@@ -363,6 +406,7 @@ void PopulateHttpError(cJSON* root, const HttpResponse& response,
             response.body.empty() ? "Gemini request failed" : response.body;
     }
     *error_message = TrimForLog(std::move(*error_message));
+    RecordFailure(error_code->c_str(), error_message->c_str(), response.status_code);
 }
 
 HttpResponse PerformGeminiModelGet(const std::string& api_key,
@@ -393,12 +437,11 @@ HttpResponse PerformGeminiModelGet(const std::string& api_key,
 
     const esp_err_t err = esp_http_client_perform(client);
     response.status_code = esp_http_client_get_status_code(client);
-    esp_http_client_cleanup(client);
-
     if (err != ESP_OK) {
         response.error_code = "transport_error";
-        response.error_message = esp_err_to_name(err);
+        response.error_message = TransportErrorText(client, err);
     }
+    esp_http_client_cleanup(client);
     return response;
 }
 
@@ -765,12 +808,11 @@ HttpResponse PerformGeminiPost(const std::string& url, const std::string& api_ke
 
     const esp_err_t err = esp_http_client_perform(client);
     response.status_code = esp_http_client_get_status_code(client);
-    esp_http_client_cleanup(client);
-
     if (err != ESP_OK) {
         response.error_code = "transport_error";
-        response.error_message = esp_err_to_name(err);
+        response.error_message = TransportErrorText(client, err);
     }
+    esp_http_client_cleanup(client);
     return response;
 }
 
@@ -955,11 +997,11 @@ HttpResponse PerformUploadStart(const std::string& api_key, size_t num_bytes)
 
     const esp_err_t err = esp_http_client_perform(client);
     response.status_code = esp_http_client_get_status_code(client);
-    esp_http_client_cleanup(client);
     if (err != ESP_OK) {
         response.error_code = "transport_error";
-        response.error_message = esp_err_to_name(err);
+        response.error_message = TransportErrorText(client, err);
     }
+    esp_http_client_cleanup(client);
     return response;
 }
 
@@ -992,7 +1034,7 @@ HttpResponse PerformUploadFinalizePcmWav(const std::string& upload_url,
     esp_err_t err = esp_http_client_open(client, total_bytes);
     if (err != ESP_OK) {
         response.error_code = "transport_error";
-        response.error_message = esp_err_to_name(err);
+        response.error_message = TransportErrorText(client, err);
         esp_http_client_cleanup(client);
         return response;
     }
@@ -1580,6 +1622,44 @@ bool BeginAuthentication()
              ApiKeySourceName(api_key_source),
              api_key_last4.empty() ? "none" : api_key_last4.c_str());
     return true;
+}
+
+bool RetryAuthenticationIfIdle()
+{
+    constexpr int64_t kMinRetryIntervalUs = 10LL * 1000 * 1000;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (!ShouldStartAuthenticationLocked()) {
+            return false;
+        }
+        const int64_t now_us = esp_timer_get_time();
+        if (s_last_auth_retry_us != 0 && now_us - s_last_auth_retry_us < kMinRetryIntervalUs) {
+            return false;
+        }
+        s_last_auth_retry_us = now_us;
+    }
+    ESP_LOGI(kTag, "Retrying Gemini authentication on demand");
+    return BeginAuthentication();
+}
+
+LastFailure GetLastFailure()
+{
+    taskENTER_CRITICAL(&s_last_failure_lock);
+    const LastFailure failure = s_last_failure;
+    taskEXIT_CRITICAL(&s_last_failure_lock);
+    return failure;
+}
+
+bool IsDnsFailure(const LastFailure& failure)
+{
+    return std::strstr(failure.detail, "RESOLVE_HOSTNAME") != nullptr;
+}
+
+bool IsTlsMemoryFailure(const LastFailure& failure)
+{
+    // mbedtls_ssl_setup -0x7F00 (MBEDTLS_ERR_SSL_ALLOC_FAILED): no 16.7 KB internal block.
+    return std::strstr(failure.detail, "-0x7F00") != nullptr ||
+           std::strstr(failure.detail, "SSL_SETUP_FAILED") != nullptr;
 }
 
 void SetNetworkState(bool connected, bool access_point_mode)

@@ -5,9 +5,12 @@
 #include "display_service.h"
 #include "esp_err.h"
 #include "footer_runtime.h"
+#include "gemini_service.h"
 #include "page_action_result.h"
 #include "summarize_page_interactions.h"
 #include "summary_service.h"
+
+#include <string>
 
 namespace summarize_page_runtime {
 
@@ -35,6 +38,13 @@ void ToggleSegment();
 void EnterScroll();
 void RequestNotesSummary();
 void RequestTodosSummary();
+// app_shell forwards Gemini events: a summary waiting on the key check starts when Gemini is
+// ready, or the failure is shown.
+void OnGeminiStateChanged(const gemini_service::Snapshot& gemini);
+// Short, user-facing reasons (toasts and the page's hint line).
+const char* GeminiProblemText(const gemini_service::Snapshot& gemini,
+                              const gemini_service::LastFailure& failure);
+std::string SummaryFailureText(const summary_service::RequestSnapshot& request);
 // Leave an entered segment/scroll control (DOWN double-click). Returns true if one was active.
 bool ExitActiveControl();
 

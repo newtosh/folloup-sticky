@@ -37,6 +37,7 @@
 #include "lock_screen_runtime.h"
 #include "overlay_runtime.h"
 #include "page_input_runtime.h"
+#include "portal_net.h"
 #include "power_key_runtime.h"
 #include "power_service.h"
 #include "project_assets.h"
@@ -90,6 +91,10 @@ TaskHandle_t s_shutdown_task = nullptr;
 std::atomic<bool> s_shutdown_teardown_started{false};
 std::atomic<bool> s_startup_complete = false;
 std::atomic<bool> s_gemini_ready = false;
+// Internal heap free at "startup complete", for /api/status: comparing it with the live int_free
+// over uptime shows whether internal RAM drifts down (a leak) or only dips during requests.
+std::atomic<uint32_t> s_boot_internal_free{0};
+
 std::mutex s_recording_session_feedback_mutex;
 recording_session_service::Phase s_last_recording_session_feedback_phase =
     recording_session_service::Phase::kIdle;
@@ -1052,10 +1057,12 @@ void HandleSummaryEvent(const summary_service::Event& event, void*)
                 BuildToast(request.status_message.c_str(), EmbeddedIconId::kCheck), 2500);
             break;
         case summary_service::RequestPhase::kFailed: {
-            const char* text =
-                request.status_message.empty() ? "Summary failed" : request.status_message.c_str();
-            err = overlay_runtime::ShowToastForDuration(BuildToast(text, EmbeddedIconId::kClose),
-                                                        2500);
+            // Say why (no transcribed notes, DNS, quota, ...), not just "Unable to summarize".
+            const std::string text = summarize_page_runtime::SummaryFailureText(request);
+            ESP_LOGW(kTag, "Summary failed: code=%s message=%s -> \"%s\"",
+                     request.error_code.c_str(), request.error_message.c_str(), text.c_str());
+            err = overlay_runtime::ShowToastForDuration(
+                BuildToast(text.c_str(), EmbeddedIconId::kClose), 3000);
             break;
         }
         case summary_service::RequestPhase::kIdle:
@@ -1242,6 +1249,15 @@ void HandleGeminiEvent(const gemini_service::Event& event, void*)
         ESP_LOGW(kTag, "Status bar update after Gemini event failed: %s",
                  esp_err_to_name(status_bar_err));
     }
+    // A summary waiting on the key check starts (or reports the failure); the Summarize page's
+    // hint line follows Gemini's state.
+    summarize_page_runtime::OnGeminiStateChanged(event.snapshot);
+    if (s_startup_complete.load(std::memory_order_relaxed) &&
+        ScreenActiveForRefresh(display_service::ScreenId::kSummarize)) {
+        (void)summarize_page_runtime::UpdateDisplayStateAndRequestRefresh(
+            display_service::RefreshMode::kPartial);
+    }
+
     // Settings > Gemini key shows the key status: follow a key saved from the portal or cleared
     // on the device. Off-screen the page gathers fresh values when it is next shown.
     if (s_startup_complete.load(std::memory_order_relaxed) &&
@@ -1760,6 +1776,25 @@ void DecorateStatusJson(cJSON* root, void*)
     cJSON_AddStringToObject(root, "tls_alloc", "internal");
 #endif
 
+    // Heap: the same one-line summary as the portal heartbeat (incl. the task whose allocation
+    // failed last), plus the startup baseline to compare int_free against.
+    char heap[256];
+    portal_net::FormatHeap(heap, sizeof(heap));
+    cJSON_AddStringToObject(root, "heap", heap);
+    cJSON_AddNumberToObject(root, "int_free_at_boot",
+                            s_boot_internal_free.load(std::memory_order_relaxed));
+
+    // Gemini: readiness and the last failed call (any of auth / summary / transcription).
+    const gemini_service::Snapshot gemini = gemini_service::GetSnapshot();
+    const gemini_service::LastFailure failure = gemini_service::GetLastFailure();
+    cJSON_AddBoolToObject(root, "gemini_ready", gemini.runtime.ready);
+    cJSON_AddBoolToObject(root, "gemini_auth_checked", gemini.runtime.auth_checked);
+    cJSON_AddStringToObject(root, "gemini_last_error", failure.code);
+    cJSON_AddStringToObject(root, "gemini_last_error_detail", failure.detail);
+    cJSON_AddNumberToObject(root, "gemini_last_error_http", failure.http_status);
+    cJSON_AddNumberToObject(root, "gemini_last_error_ms", failure.at_ms);
+    cJSON_AddNumberToObject(root, "gemini_error_count", failure.count);
+
     const power_service::PmicPowerReason reason = power_service::GetPmicPowerReason();
     cJSON* pmic = cJSON_AddObjectToObject(root, "pmic");
     if (pmic == nullptr) {
@@ -2103,6 +2138,9 @@ void Run()
     }
     s_startup_complete.store(true, std::memory_order_relaxed);
     LogBootHeap("startup complete");
+    s_boot_internal_free.store(
+        static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+        std::memory_order_relaxed);
 }
 
 }  // namespace app_shell

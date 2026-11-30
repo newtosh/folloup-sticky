@@ -752,7 +752,7 @@ void LogPortalHeartbeat(const char* reason)
     wifi_sta_list_t stations = {};
     const int sta_count = esp_wifi_ap_get_sta_list(&stations) == ESP_OK ? stations.num : -1;
     const portal_net::SendCounters sends = portal_net::GetSendCounters();
-    char heap[200];
+    char heap[256];
     portal_net::FormatHeap(heap, sizeof(heap));
     ESP_LOGI(kTag,
              "Portal diag (%s): ap_clients=%d dns_queries=%lu captive_answers=%lu http_conns=%lu "
