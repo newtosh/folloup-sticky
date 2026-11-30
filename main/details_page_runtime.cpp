@@ -7,10 +7,14 @@
 #include <string>
 
 #include "epaper_ui/details_page.h"
+#include "epaper_ui/toast.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "followup_task_config.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
+#include "overlay_runtime.h"
 #include "page_navigation/page_focus_projection.h"
 #include "playback_service.h"
 #include "recording_archive_service.h"
@@ -40,7 +44,7 @@ void TranscribeWorker(void* arg)
         (void)recording_session_service::BeginArchivedTranscription(*recording_id);
     }
     s_transcribe_worker_active.store(false, std::memory_order_release);
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 // Playback streams the recording's WAV to the codec; like transcription it runs on
@@ -278,6 +282,14 @@ bool ConsumePendingBack()
     return s_pending_back.exchange(false, std::memory_order_relaxed);
 }
 
+void ShowTranscriptionToast(const char* text)
+{
+    epaper_ui::ToastState toast = {};
+    toast.visible = true;
+    toast.body_text = text;
+    (void)overlay_runtime::ShowToastForDuration(toast, 2500);
+}
+
 void RequestTranscribe()
 {
     std::string recording_id;
@@ -286,24 +298,42 @@ void RequestTranscribe()
         recording_id = s_coordinator.recording_id();
     }
     if (recording_id.empty()) {
+        ESP_LOGW(kTag, "RequestTranscribe: empty recording_id");
+        ShowTranscriptionToast("Hold ACTION to record first");
         return;
     }
     // Serialize to one re-transcription at a time; kick it off on a dedicated worker (never on the
-    // input task that dispatched us). The worker reuses the live transcription pipeline, so the same
-    // toasts fire and the transcript is saved to SD; app_shell re-syncs this page on completion.
+    // input task that dispatched us). The worker loads the WAV and starts transcription.
     bool expected = false;
     if (!s_transcribe_worker_active.compare_exchange_strong(expected, true,
                                                             std::memory_order_acq_rel)) {
+        ESP_LOGW(kTag, "RequestTranscribe: worker already active");
+        ShowTranscriptionToast("Transcription unavailable: request_in_flight");
         return;
     }
     auto* recording_id_arg = new std::string(std::move(recording_id));
-    const BaseType_t created = xTaskCreatePinnedToCore(
-        TranscribeWorker, "det_txcribe", kTranscribeWorkerStackWords, recording_id_arg,
-        followup_task_config::kPriorityGemini, nullptr, followup_task_config::kAppCore);
+    constexpr uint32_t kTranscribeWorkerStackBytes = kTranscribeWorkerStackWords;
+    const unsigned internal_free = static_cast<unsigned>(
+        heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    const unsigned largest = static_cast<unsigned>(
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    ESP_LOGI(kTag,
+             "Creating det_txcribe stack %u bytes caps=SPIRAM|8BIT internal_free=%u largest=%u",
+             static_cast<unsigned>(kTranscribeWorkerStackBytes), internal_free, largest);
+    const BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
+        TranscribeWorker, "det_txcribe", kTranscribeWorkerStackBytes, recording_id_arg,
+        followup_task_config::kPriorityGemini, nullptr, followup_task_config::kAppCore,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (created != pdPASS) {
         delete recording_id_arg;
         s_transcribe_worker_active.store(false, std::memory_order_release);
+        ESP_LOGW(kTag,
+                 "RequestTranscribe: task create failed internal_free=%u largest=%u",
+                 internal_free, largest);
+        ShowTranscriptionToast("Transcription unavailable: task_start_failed");
+        return;
     }
+    ESP_LOGI(kTag, "RequestTranscribe: started");
 }
 
 void RequestPlay()

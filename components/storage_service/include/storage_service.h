@@ -23,6 +23,8 @@ enum class Operation {
     kFormatSd,
     kEnterUsbMode,
     kExitUsbMode,
+    // Runs fn(arg) on the storage worker, which has an internal stack from boot.
+    kDeferred,
 };
 
 enum class OperationPhase {
@@ -65,6 +67,9 @@ bool IsWriteBusy();
 Snapshot GetSnapshot();
 bool GetStorageStats(StorageStats* stats);
 esp_err_t RunWithMountedFilesystem(MountedFilesystemHandler handler, void* context);
+// Queue fn(arg) onto the storage worker. The caller keeps arg alive until fn runs;
+// fn owns arg after a successful return.
+esp_err_t Defer(void (*fn)(void*), void* arg);
 
 // Re-initialize the SD card after light sleep. The SDMMC card loses its state
 // across a light-sleep cycle, so the cached mount handle is stale on wake and

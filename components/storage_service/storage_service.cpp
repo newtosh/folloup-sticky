@@ -48,6 +48,8 @@ constexpr const char* kDefaultDirectories[] = {
 
 struct QueuedRequest {
     Operation operation = Operation::kNone;
+    void (*fn)(void*) = nullptr;
+    void* arg = nullptr;
 };
 
 bool s_initialized = false;
@@ -568,6 +570,11 @@ void StorageWorker(void*)
             case Operation::kExitUsbMode:
                 HandleExitUsbModeRequest();
                 break;
+            case Operation::kDeferred:
+                if (request.fn != nullptr) {
+                    request.fn(request.arg);
+                }
+                break;
             case Operation::kNone:
                 break;
         }
@@ -575,6 +582,22 @@ void StorageWorker(void*)
 }
 
 }  // namespace
+
+esp_err_t Defer(void (*fn)(void*), void* arg)
+{
+    if (fn == nullptr || s_request_queue == nullptr) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    QueuedRequest request = {};
+    request.operation = Operation::kDeferred;
+    request.fn = fn;
+    request.arg = arg;
+    if (xQueueSend(s_request_queue, &request, 0) != pdTRUE) {
+        ESP_LOGW(kTag, "Storage request queue full for deferred work");
+        return ESP_ERR_TIMEOUT;
+    }
+    return ESP_OK;
+}
 
 esp_err_t Init()
 {
@@ -956,6 +979,8 @@ const char* OperationName(Operation operation)
             return "enter_usb_mode";
         case Operation::kExitUsbMode:
             return "exit_usb_mode";
+        case Operation::kDeferred:
+            return "deferred";
     }
     return "unknown";
 }

@@ -1519,6 +1519,16 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
     // evaluated before per-screen page input. Taps (single/double click) fall
     // through the switch's default below and are routed to the page handlers.
     if (event.button == button_service::ButtonId::kAction) {
+        // A click on the details page is Transcribe/Play, not a recording.
+        // Press-down would arm and press-up would cancel before the click lands.
+        const bool details_click =
+            display_service::GetCurrentScreen() == display_service::ScreenId::kDetails &&
+            (event.event == button_service::ButtonEvent::kPressDown ||
+             event.event == button_service::ButtonEvent::kPressUp);
+        if (details_click) {
+            // Fall through to the page. A hold still reaches long-press below,
+            // but without an arm it does not start a take.
+        } else {
         const recording_session_service::Context recording_context =
             BuildRecordingSessionContext();
         bool handled = false;
@@ -1537,6 +1547,7 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
         }
         if (handled) {
             return;
+        }
         }
     }
 

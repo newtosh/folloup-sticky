@@ -432,7 +432,7 @@ std::string SummaryFailureText(const summary_service::RequestSnapshot& request)
 {
     const std::string& code = request.error_code;
     if (code == "no_summary_source") {
-        return "Nothing to summarize yet";
+        return "Hold ACTION to record first";
     }
     if (code == "gemini_not_ready") {
         return "Gemini not connected";
