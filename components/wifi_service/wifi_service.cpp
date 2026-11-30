@@ -115,6 +115,11 @@ enum class TransitionRequest : uint8_t {
     kStartScan,
 };
 
+struct TransitionItem {
+    TransitionRequest request = TransitionRequest::kStopWifi;
+    const char* reason = nullptr;
+};
+
 struct Credentials {
     std::string ssid;
     std::string password;
@@ -187,6 +192,13 @@ bool s_boot_known_scan = false;
 bool s_failover_pending = false;
 bool s_failover_used = false;
 char s_failover_failed[kKnownSsidMax + 1] = {};
+const char* s_transition_reason = "unspecified";
+std::atomic<bool> s_ap_transition{false};
+std::atomic<bool> s_block_ap_auto_restore{false};
+std::atomic<int> s_swallow_sta_disconnect{0};
+bool s_hold_ap_after_connect = false;
+esp_timer_handle_t s_portal_hold_timer = nullptr;
+constexpr int64_t kPortalApHoldUs = 45LL * 1000 * 1000;
 Credentials s_active_credentials;
 ScanSnapshot s_scan_snapshot = {};
 std::mutex s_state_mutex;
@@ -235,6 +247,41 @@ void CheckOrAbort(esp_err_t err, const char* operation)
         ESP_LOGE(kTag, "%s failed: %s", operation, esp_err_to_name(err));
         ESP_ERROR_CHECK(err);
     }
+}
+
+const char* WifiModeName(wifi_mode_t mode)
+{
+    switch (mode) {
+        case WIFI_MODE_STA:
+            return "STA";
+        case WIFI_MODE_AP:
+            return "AP";
+        case WIFI_MODE_APSTA:
+            return "APSTA";
+        case WIFI_MODE_NAN:
+            return "NAN";
+        default:
+            return "OFF";
+    }
+}
+
+bool StationAssociated()
+{
+    wifi_ap_record_t info = {};
+    return esp_wifi_sta_get_ap_info(&info) == ESP_OK;
+}
+
+void LogWifiTransition(const char* reason, wifi_mode_t before, bool sta_before)
+{
+    wifi_mode_t after = WIFI_MODE_NULL;
+    if (esp_wifi_get_mode(&after) != ESP_OK) {
+        after = WIFI_MODE_NULL;
+    }
+    const bool sta_after = StationAssociated();
+    ESP_LOGI(kTag, "Wi-Fi %s -> %s reason=%s sta_associated %d -> %d",
+             WifiModeName(before), WifiModeName(after),
+             reason != nullptr && reason[0] != '\0' ? reason : "unspecified",
+             sta_before ? 1 : 0, sta_after ? 1 : 0);
 }
 
 UiState BuildUiStateLocked()
@@ -1653,12 +1700,16 @@ void InitializeStack()
     s_stack_initialized = true;
 }
 
-bool QueueTransition(TransitionRequest request)
+bool QueueTransition(TransitionRequest request, const char* reason = nullptr)
 {
     if (s_transition_queue == nullptr) {
         return false;
     }
-    if (xQueueSend(s_transition_queue, &request, 0) != pdPASS) {
+    const TransitionItem item = {
+        .request = request,
+        .reason = reason != nullptr && reason[0] != '\0' ? reason : "unspecified",
+    };
+    if (xQueueSend(s_transition_queue, &item, 0) != pdPASS) {
         ESP_LOGW(kTag, "Wi-Fi transition queue full");
         return false;
     }
@@ -1773,6 +1824,9 @@ void EnterAccessPointModeNow()
     wifi_config_t config = {};
     ConfigureAccessPointConfig(ap_ssid, &config);
 
+    wifi_mode_t mode_before = WIFI_MODE_NULL;
+    (void)esp_wifi_get_mode(&mode_before);
+    const bool sta_before = StationAssociated();
     esp_err_t err = esp_wifi_stop();
     if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_INIT && err != ESP_ERR_WIFI_NOT_STARTED) {
         ESP_ERROR_CHECK(err);
@@ -1780,6 +1834,7 @@ void EnterAccessPointModeNow()
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &config));
     ESP_ERROR_CHECK(esp_wifi_start());
+    LogWifiTransition(s_transition_reason, mode_before, sta_before);
 
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
@@ -1899,6 +1954,9 @@ void StartStationAttempt(bool allow_ap_fallback)
             s_rssi = 0;
         }
 
+        wifi_mode_t mode_before = WIFI_MODE_NULL;
+        (void)esp_wifi_get_mode(&mode_before);
+        const bool sta_before = StationAssociated();
         esp_err_t err = esp_wifi_stop();
         if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_INIT && err != ESP_ERR_WIFI_NOT_STARTED) {
             ESP_ERROR_CHECK(err);
@@ -1910,6 +1968,7 @@ void StartStationAttempt(bool allow_ap_fallback)
             ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_config));
         }
         ESP_ERROR_CHECK(esp_wifi_start());
+        LogWifiTransition(s_transition_reason, mode_before, sta_before);
 
         {
             std::lock_guard<std::mutex> lock(s_state_mutex);
@@ -1951,6 +2010,9 @@ void StartStationAttempt(bool allow_ap_fallback)
         ConfigureAccessPointConfig(ap_ssid, &ap_config);
     }
 
+    wifi_mode_t mode_before = WIFI_MODE_NULL;
+    (void)esp_wifi_get_mode(&mode_before);
+    const bool sta_before = StationAssociated();
     esp_err_t err = esp_wifi_stop();
     if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_INIT && err != ESP_ERR_WIFI_NOT_STARTED) {
         ESP_ERROR_CHECK(err);
@@ -1961,6 +2023,7 @@ void StartStationAttempt(bool allow_ap_fallback)
     }
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &station_config));
     ESP_ERROR_CHECK(esp_wifi_start());
+    LogWifiTransition(s_transition_reason, mode_before, sta_before);
 
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
@@ -2023,8 +2086,10 @@ void DisconnectStationNow(bool clear_saved_credentials)
 // the snapshot in kRunning; this only does the radio work.
 void StartNetworkScanNow()
 {
-    if (GeminiOutboundActive()) {
-        ESP_LOGI(kTag, "Scan deferred: Gemini handshake in progress");
+    if (GeminiOutboundActive() || s_ap_transition.load()) {
+        ESP_LOGI(kTag, "Scan deferred: %s",
+                 s_ap_transition.load() ? "AP transition in progress"
+                                        : "Gemini handshake in progress");
         ResolveInFlightScan(ESP_ERR_INVALID_STATE);
         if (s_failover_pending) {
             ScheduleDelayedReconnect(5LL * 1000 * 1000);
@@ -2156,6 +2221,87 @@ void StartNetworkScanNow()
     ESP_LOGI(kTag, "Network scan started");
 }
 
+// Switch the soft-AP on or off without esp_wifi_stop when the station is already
+// associated. A full stop drops the STA link and its IP, which is what made a
+// Gemini pause look like the device flapping between the network and the AP.
+// Returns false when there is no live station; the caller uses the stop/start path.
+bool ToggleAccessPointInPlace(bool enable)
+{
+    wifi_mode_t before = WIFI_MODE_NULL;
+    if (esp_wifi_get_mode(&before) != ESP_OK) {
+        return false;
+    }
+    if (before != WIFI_MODE_STA && before != WIFI_MODE_APSTA) {
+        return false;
+    }
+    if (!StationAssociated()) {
+        return false;
+    }
+
+    std::string ap_ssid;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        s_suppress_disconnect_event = true;
+        ap_ssid = s_ap_ssid;
+    }
+    s_swallow_sta_disconnect.store(1);
+
+    esp_err_t err = ESP_OK;
+    if (enable) {
+        UpdateAccessPointIdentity();
+        {
+            std::lock_guard<std::mutex> lock(s_state_mutex);
+            ap_ssid = s_ap_ssid;
+        }
+        wifi_config_t ap_config = {};
+        ConfigureAccessPointConfig(ap_ssid, &ap_config);
+        if (before != WIFI_MODE_APSTA) {
+            err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        }
+        if (err == ESP_OK) {
+            const esp_err_t config_err = esp_wifi_set_config(WIFI_IF_AP, &ap_config);
+            if (config_err != ESP_OK) {
+                err = config_err;
+            }
+        }
+    } else {
+        StopConfigPortal();
+        if (before != WIFI_MODE_STA) {
+            err = esp_wifi_set_mode(WIFI_MODE_STA);
+        }
+    }
+    LogWifiTransition(s_transition_reason, before, true);
+
+    const bool sta_after = StationAssociated();
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        s_suppress_disconnect_event = false;
+        if (!sta_after) {
+            s_connected = false;
+            s_ip_address.clear();
+            s_rssi = 0;
+        } else if (enable) {
+            s_ap_url = IpInfoToUrl(s_ap_netif);
+        }
+    }
+    if (err != ESP_OK || !sta_after) {
+        ESP_LOGW(kTag, "In-place AP toggle failed (%s, sta_up=%d); restarting Wi-Fi",
+                 esp_err_to_name(err), sta_after ? 1 : 0);
+        s_swallow_sta_disconnect.store(0);
+        return false;
+    }
+
+    if (enable) {
+        StartConfigPortal();
+        s_ap_station_count.store(0);
+        TouchApActivity();
+        Notify(State::kConnected, GetUiState().ip_address);
+    } else {
+        Notify(State::kConnected, GetUiState().ip_address);
+    }
+    return true;
+}
+
 void HandleTransitionRequest(TransitionRequest request)
 {
     switch (request) {
@@ -2173,10 +2319,18 @@ void HandleTransitionRequest(TransitionRequest request)
             StartStationAttempt(false);
             break;
         case TransitionRequest::kEnterAccessPoint:
-            EnterAccessPointModeNow();
+            s_ap_transition.store(true);
+            if (!ToggleAccessPointInPlace(true)) {
+                EnterAccessPointModeNow();
+            }
+            s_ap_transition.store(false);
             break;
         case TransitionRequest::kDisableAccessPoint:
-            StartStationAttempt(false);
+            s_ap_transition.store(true);
+            if (!ToggleAccessPointInPlace(false)) {
+                StartStationAttempt(false);
+            }
+            s_ap_transition.store(false);
             s_ap_quiesce_done.fetch_add(1);
             break;
         case TransitionRequest::kDisconnectStation:
@@ -2190,10 +2344,11 @@ void HandleTransitionRequest(TransitionRequest request)
 
 void TransitionWorker(void*)
 {
-    TransitionRequest request = TransitionRequest::kStopWifi;
+    TransitionItem item = {};
     while (true) {
-        if (xQueueReceive(s_transition_queue, &request, portMAX_DELAY) == pdTRUE) {
-            HandleTransitionRequest(request);
+        if (xQueueReceive(s_transition_queue, &item, portMAX_DELAY) == pdTRUE) {
+            s_transition_reason = item.reason != nullptr ? item.reason : "unspecified";
+            HandleTransitionRequest(item.request);
         }
     }
 }
@@ -2255,7 +2410,7 @@ void ConsiderKnownFailover(bool scan_ok)
         s_current_ssid = next.ssid;
     }
     ESP_LOGI(kTag, "Joining known network %s", next.ssid.c_str());
-    if (!QueueTransition(TransitionRequest::kStartStation)) {
+    if (!QueueTransition(TransitionRequest::kStartStation, "failover")) {
         std::lock_guard<std::mutex> lock(s_state_mutex);
         s_reconnecting = false;
     }
@@ -2397,7 +2552,7 @@ void OnReconnectDelayElapsed(void*)
         }
         return;
     }
-    if (!QueueTransition(TransitionRequest::kStartStation)) {
+    if (!QueueTransition(TransitionRequest::kStartStation, "reconnect")) {
         std::lock_guard<std::mutex> lock(s_state_mutex);
         s_reconnecting = false;
         ESP_LOGW(kTag, "Wi-Fi reconnect queue request failed");
@@ -2423,6 +2578,10 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
 
     if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
         auto* event = static_cast<wifi_event_sta_disconnected_t*>(event_data);
+        if (s_swallow_sta_disconnect.exchange(0) > 0 && StationAssociated()) {
+            ESP_LOGI(kTag, "STA disconnect during AP toggle ignored; link still associated");
+            return;
+        }
         bool suppress = false;
         bool should_reconnect = false;
         bool attempts_exhausted = false;
@@ -2491,7 +2650,7 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
                     ScheduleDelayedReconnect(delay_us);
                     ESP_LOGI(kTag, "AP client connected: reconnect %d/%d delayed %d s", attempt,
                              kMaxReconnectAttempts, static_cast<int>(delay_us / 1000000));
-                } else if (!QueueTransition(TransitionRequest::kStartStation)) {
+                } else if (!QueueTransition(TransitionRequest::kStartStation, "reconnect")) {
                     std::lock_guard<std::mutex> lock(s_state_mutex);
                     s_reconnecting = false;
                     ESP_LOGW(kTag, "Wi-Fi reconnect queue request failed");
@@ -2552,6 +2711,21 @@ void HandleIpEvent(int32_t event_id, void* event_data)
         }
     }
 
+    bool hold_ap = false;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        hold_ap = s_hold_ap_after_connect && s_access_point_mode;
+        s_hold_ap_after_connect = false;
+    }
+    if (hold_ap && s_portal_hold_timer != nullptr) {
+        esp_timer_stop(s_portal_hold_timer);
+        if (esp_timer_start_once(s_portal_hold_timer, static_cast<uint64_t>(kPortalApHoldUs)) ==
+            ESP_OK) {
+            ESP_LOGI(kTag, "Portal joined; soft-AP stays up for %d s so the phone can see the result",
+                     static_cast<int>(kPortalApHoldUs / (1000 * 1000)));
+        }
+    }
+
     Notify(State::kConnected, ip_address);
 }
 
@@ -2583,10 +2757,12 @@ void CheckAccessPointIdle()
     }
     ESP_LOGW(kTag, "AP auto-off: no phone joined and no HTTP for %lld s",
              static_cast<long long>(idle_us / (1000 * 1000)));
-    SetAccessPointEnabled(false);
+    SetAccessPointEnabled(false, "ap-idle");
 }
 
 }  // namespace
+
+void OnPortalApHoldElapsed(void*);
 
 esp_err_t Init()
 {
@@ -2640,7 +2816,16 @@ esp_err_t Init()
     ESP_ERROR_CHECK(esp_timer_create(&ap_idle_timer_args, &s_ap_idle_timer));
     ESP_ERROR_CHECK(esp_timer_start_periodic(s_ap_idle_timer, kApIdleCheckPeriodUs));
 
-    s_transition_queue = xQueueCreate(kTransitionQueueDepth, sizeof(TransitionRequest));
+    esp_timer_create_args_t portal_hold_args = {
+        .callback = OnPortalApHoldElapsed,
+        .arg = nullptr,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "wifi_portal_hold",
+        .skip_unhandled_events = true,
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&portal_hold_args, &s_portal_hold_timer));
+
+    s_transition_queue = xQueueCreate(kTransitionQueueDepth, sizeof(TransitionItem));
     if (s_transition_queue == nullptr) {
         return ESP_ERR_NO_MEM;
     }
@@ -2694,7 +2879,7 @@ void Start()
         ESP_LOGI(kTag, "Wi-Fi switch is off (NVS wifi/enabled); not starting Wi-Fi");
         return;
     }
-    QueueTransition(TransitionRequest::kStart);
+    QueueTransition(TransitionRequest::kStart, "boot");
 }
 
 void SetEventHandler(EventHandler handler, void* context)
@@ -2728,11 +2913,28 @@ void SetWifiEnabled(bool enabled)
         s_reconnect_attempts = 0;
         s_reconnect_suspended = false;
     }
-    QueueTransition(enabled ? TransitionRequest::kStart : TransitionRequest::kStopWifi);
+    QueueTransition(enabled ? TransitionRequest::kStart : TransitionRequest::kStopWifi,
+                    enabled ? "wifi-on" : "wifi-off");
 }
 
-void SetAccessPointEnabled(bool enabled)
+void OnPortalApHoldElapsed(void*)
 {
+    ESP_LOGI(kTag, "Portal result hold elapsed; turning the soft-AP off");
+    s_block_ap_auto_restore.store(true);
+    SetAccessPointEnabled(false, "portal-hold");
+}
+
+void SetAccessPointEnabled(bool enabled, const char* reason)
+{
+    const char* why = reason != nullptr && reason[0] != '\0'
+                          ? reason
+                          : (enabled ? "user-ap-on" : "user-ap-off");
+    if (enabled && std::strcmp(why, "gemini-restore") != 0) {
+        s_block_ap_auto_restore.store(false);
+        if (s_portal_hold_timer != nullptr) {
+            esp_timer_stop(s_portal_hold_timer);
+        }
+    }
     CancelDelayedReconnect();
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
@@ -2744,7 +2946,8 @@ void SetAccessPointEnabled(bool enabled)
         s_reconnect_suspended = false;
     }
     QueueTransition(enabled ? TransitionRequest::kEnterAccessPoint
-                            : TransitionRequest::kDisableAccessPoint);
+                            : TransitionRequest::kDisableAccessPoint,
+                    why);
 }
 
 void EnterAccessPointMode()
@@ -2822,7 +3025,7 @@ void SuspendAccessPointForOutbound()
         s_reconnect_attempts = 0;
         s_reconnect_suspended = false;
     }
-    if (!QueueTransition(TransitionRequest::kDisableAccessPoint)) {
+    if (!QueueTransition(TransitionRequest::kDisableAccessPoint, "gemini-pause")) {
         std::lock_guard<std::mutex> pause(s_outbound_pause_mutex);
         std::lock_guard<std::mutex> state(s_state_mutex);
         s_access_point_mode = true;
@@ -2850,8 +3053,12 @@ void RestoreAccessPointAfterOutbound()
     if (!restore) {
         return;
     }
+    if (s_block_ap_auto_restore.load()) {
+        ESP_LOGI(kTag, "Skipping soft-AP restore; portal hold already turned it off");
+        return;
+    }
     ESP_LOGI(kTag, "Gemini outbound: restoring soft-AP and captive portal");
-    SetAccessPointEnabled(true);
+    SetAccessPointEnabled(true, "gemini-restore");
 }
 
 bool ConnectToNetwork(const std::string& ssid, const std::string& password, bool save_on_success)
@@ -2880,9 +3087,10 @@ bool ConnectToNetwork(const std::string& ssid, const std::string& password, bool
         s_failover_pending = false;
         s_failover_used = false;
         s_failover_failed[0] = '\0';
+        s_hold_ap_after_connect = s_access_point_mode;
     }
 
-    return QueueTransition(TransitionRequest::kStartStation);
+    return QueueTransition(TransitionRequest::kStartStation, "connect");
 }
 
 bool DisconnectFromNetwork(bool clear_saved_credentials)
@@ -2892,13 +3100,17 @@ bool DisconnectFromNetwork(bool clear_saved_credentials)
         std::lock_guard<std::mutex> lock(s_state_mutex);
         s_clear_saved_credentials_on_disconnect = clear_saved_credentials;
     }
-    return QueueTransition(TransitionRequest::kDisconnectStation);
+    return QueueTransition(TransitionRequest::kDisconnectStation, "disconnect");
 }
 
 bool StartNetworkScan()
 {
     if (GeminiOutboundActive()) {
         ESP_LOGI(kTag, "Scan denied: Gemini handshake in progress");
+        return false;
+    }
+    if (s_ap_transition.load()) {
+        ESP_LOGI(kTag, "Scan denied: AP transition in progress");
         return false;
     }
     InitializeStack();
@@ -2946,7 +3158,7 @@ bool StartNetworkScan()
         }
     }
 
-    if (!QueueTransition(TransitionRequest::kStartScan)) {
+    if (!QueueTransition(TransitionRequest::kStartScan, "scan")) {
         ResolveInFlightScan(ESP_ERR_NO_MEM);
         return false;
     }
@@ -3005,7 +3217,7 @@ void RecoverAfterLightSleep()
         }
 
         ESP_LOGI(kTag, "Recovering Wi-Fi AP mode after light sleep");
-        (void)QueueTransition(TransitionRequest::kEnterAccessPoint);
+        (void)QueueTransition(TransitionRequest::kEnterAccessPoint, "light-sleep");
         return;
     }
 
@@ -3040,7 +3252,7 @@ void RecoverAfterLightSleep()
     }
 
     ESP_LOGI(kTag, "Recovering Wi-Fi station after light sleep");
-    if (!QueueTransition(TransitionRequest::kStartStation)) {
+    if (!QueueTransition(TransitionRequest::kStartStation, "light-sleep")) {
         std::lock_guard<std::mutex> lock(s_state_mutex);
         s_reconnecting = false;
         ESP_LOGW(kTag, "Wi-Fi recovery queue request failed after light sleep");
@@ -3146,7 +3358,7 @@ bool ShutdownForPowerOff(uint32_t timeout_ms)
         return true;
     }
     const uint32_t generation = s_wifi_stop_generation.load();
-    const bool queued = QueueTransition(TransitionRequest::kStopWifi);
+    const bool queued = QueueTransition(TransitionRequest::kStopWifi, "power-off");
     const int64_t deadline_us = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000;
     while (queued && s_wifi_stop_generation.load() == generation &&
            esp_timer_get_time() < deadline_us) {

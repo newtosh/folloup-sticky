@@ -130,6 +130,9 @@ bool s_initialized = false;
 bool s_network_connected = false;
 bool s_access_point_mode = false;
 bool s_request_in_flight = false;
+int64_t s_auth_backoff_until_us = 0;
+bool s_logged_ap_defer = false;
+esp_timer_handle_t s_auth_backoff_timer = nullptr;
 bool s_auth_checked = false;
 bool s_authenticated = false;
 uint32_t s_auth_generation = 0;
@@ -532,6 +535,8 @@ AuthResult Authenticate(const std::string& api_key, const std::string& model_nam
     return result;
 }
 
+void ArmAuthLinkDropBackoff();
+
 void CompleteAuthentication(uint32_t generation, const AuthResult& result)
 {
     bool stale_result = false;
@@ -570,6 +575,15 @@ void CompleteAuthentication(uint32_t generation, const AuthResult& result)
     }
 
     if (!result.success) {
+        bool link_down = false;
+        {
+            std::lock_guard<std::mutex> lock(s_mutex);
+            link_down = !s_network_connected;
+        }
+        if (link_down) {
+            ESP_LOGW(kTag, "Gemini authentication failed because the link dropped; backing off 30 s");
+            ArmAuthLinkDropBackoff();
+        }
         ESP_LOGW(kTag, "Gemini authentication failed: http=%d code=%s message=%s",
                  result.http_status,
                  result.error_code.empty() ? "http_error" : result.error_code.c_str(),
@@ -612,12 +626,69 @@ void AuthenticationTask(void* arg)
 void MaybeBeginAuthentication()
 {
     bool should_start = false;
+    bool defer_ap = false;
+    bool defer_backoff = false;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        should_start = ShouldStartAuthenticationLocked();
+        const bool ready = ShouldStartAuthenticationLocked();
+        const bool backoff = s_auth_backoff_until_us != 0 &&
+                             esp_timer_get_time() < s_auth_backoff_until_us;
+        if (ready && s_access_point_mode) {
+            defer_ap = true;
+        } else if (ready && backoff) {
+            defer_backoff = true;
+        } else {
+            should_start = ready;
+        }
+        if (!s_access_point_mode) {
+            s_logged_ap_defer = false;
+        }
+    }
+    if (defer_ap) {
+        if (!s_logged_ap_defer) {
+            s_logged_ap_defer = true;
+            ESP_LOGI(kTag, "Deferring Gemini authentication until the soft-AP is off");
+        }
+        return;
+    }
+    if (defer_backoff) {
+        ESP_LOGI(kTag, "Deferring Gemini authentication; link-drop backoff");
+        return;
     }
     if (should_start) {
         (void)BeginAuthentication();
+    }
+}
+
+void OnAuthBackoffElapsed(void*)
+{
+    ESP_LOGI(kTag, "Gemini auth backoff elapsed");
+    MaybeBeginAuthentication();
+}
+
+void ArmAuthLinkDropBackoff()
+{
+    constexpr int64_t kBackoffUs = 30LL * 1000 * 1000;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_auth_backoff_until_us = esp_timer_get_time() + kBackoffUs;
+    }
+    if (s_auth_backoff_timer == nullptr) {
+        esp_timer_create_args_t args = {
+            .callback = OnAuthBackoffElapsed,
+            .arg = nullptr,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "gemini_auth_backoff",
+            .skip_unhandled_events = true,
+        };
+        if (esp_timer_create(&args, &s_auth_backoff_timer) != ESP_OK) {
+            ESP_LOGW(kTag, "Could not create the Gemini auth backoff timer");
+            return;
+        }
+    }
+    esp_timer_stop(s_auth_backoff_timer);
+    if (esp_timer_start_once(s_auth_backoff_timer, static_cast<uint64_t>(kBackoffUs)) != ESP_OK) {
+        ESP_LOGW(kTag, "Could not start the Gemini auth backoff timer");
     }
 }
 
@@ -1313,7 +1384,7 @@ Result ApplySettingsPatch(const SettingsPatch& patch)
 
     Notify();
     if (should_start_auth) {
-        (void)BeginAuthentication();
+        MaybeBeginAuthentication();
     }
     return {
         .success = true,
@@ -1367,7 +1438,7 @@ Result ClearStoredApiKey()
     }
 
     if (should_start_auth) {
-        (void)BeginAuthentication();
+        MaybeBeginAuthentication();
     }
     return {
         .success = true,

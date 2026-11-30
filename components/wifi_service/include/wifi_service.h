@@ -79,14 +79,16 @@ using ScanDeferProvider = bool (*)(void* context);
 void SetScanDeferProvider(ScanDeferProvider provider, void* context);
 // The user's Wi-Fi switch; also saved to NVS (wifi/enabled) so it survives restarts.
 void SetWifiEnabled(bool enabled);
-void SetAccessPointEnabled(bool enabled);
+// `reason` is a short literal for the serial log. Null means a user toggle.
+void SetAccessPointEnabled(bool enabled, const char* reason = nullptr);
 void EnterAccessPointMode();
 
 // Drop the soft-AP and its captive portal (HTTP server and DNS) if they are up,
-// so a Gemini TLS handshake can get a contiguous internal block. The station is
-// restarted and, when credentials exist, given a few seconds to come back.
-// Nested calls keep the AP down until the matching Restore. Nothing is written
-// to NVS: a restart still comes up with the AP off.
+// so a Gemini TLS handshake can get a contiguous internal block. When the
+// station is already associated this only switches the mode; it does not call
+// esp_wifi_stop, so the STA link and its IP stay up. Nested calls keep the AP
+// down until the matching Restore. Nothing is written to NVS: a restart still
+// comes up with the AP off.
 void SuspendAccessPointForOutbound();
 // Pair with Suspend. Brings the AP and portal back only if they were running
 // when the outermost Suspend ran.
