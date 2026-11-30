@@ -17,6 +17,7 @@
 #include "esp_attr.h"
 #include "ext_ram_bss.h"
 #include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -26,6 +27,7 @@
 #include "nvs.h"
 #include "recording_service.h"
 #include "sdkconfig.h"
+#include "wifi_service.h"
 
 namespace gemini_service {
 namespace {
@@ -411,9 +413,27 @@ void PopulateHttpError(cJSON* root, const HttpResponse& response,
     RecordFailure(error_code->c_str(), error_message->c_str(), response.status_code);
 }
 
+// Holds the soft-AP down for one Gemini call. Nested (a transcription wraps
+// several handshakes) so the portal is restored once, after the last call.
+class OutboundAccessPointPause {
+public:
+    OutboundAccessPointPause() { wifi_service::SuspendAccessPointForOutbound(); }
+    ~OutboundAccessPointPause() { wifi_service::RestoreAccessPointAfterOutbound(); }
+    OutboundAccessPointPause(const OutboundAccessPointPause&) = delete;
+    OutboundAccessPointPause& operator=(const OutboundAccessPointPause&) = delete;
+};
+
+void LogHeapBeforeTls()
+{
+    const unsigned largest = static_cast<unsigned>(
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    ESP_LOGI(kTag, "Before TLS handshake: largest internal block %u", largest);
+}
+
 HttpResponse PerformGeminiModelGet(const std::string& api_key,
                                    const std::string& model_name)
 {
+    OutboundAccessPointPause pause_ap;
     HttpResponse response = {};
     std::string url = kGeminiApiBaseUrl;
     url += model_name;
@@ -437,6 +457,7 @@ HttpResponse PerformGeminiModelGet(const std::string& api_key,
     esp_http_client_set_header(client, "Accept", "application/json");
     esp_http_client_set_header(client, "User-Agent", "folloup-sticky");
 
+    LogHeapBeforeTls();
     const esp_err_t err = esp_http_client_perform(client);
     response.status_code = esp_http_client_get_status_code(client);
     if (err != ESP_OK) {
@@ -785,6 +806,7 @@ esp_err_t HandlePortalRuntimeGet(httpd_req_t* request)
 HttpResponse PerformGeminiPost(const std::string& url, const std::string& api_key,
                                const std::string& body)
 {
+    OutboundAccessPointPause pause_ap;
     HttpResponse response = {};
 
     esp_http_client_config_t config = {};
@@ -808,6 +830,7 @@ HttpResponse PerformGeminiPost(const std::string& url, const std::string& api_ke
     esp_http_client_set_header(client, "User-Agent", "folloup-sticky");
     esp_http_client_set_post_field(client, body.c_str(), static_cast<int>(body.size()));
 
+    LogHeapBeforeTls();
     const esp_err_t err = esp_http_client_perform(client);
     response.status_code = esp_http_client_get_status_code(client);
     if (err != ESP_OK) {
@@ -969,6 +992,7 @@ bool ReadHttpResponseBody(esp_http_client_handle_t client, HttpResponse* respons
 
 HttpResponse PerformUploadStart(const std::string& api_key, size_t num_bytes)
 {
+    OutboundAccessPointPause pause_ap;
     HttpResponse response = {};
 
     esp_http_client_config_t config = {};
@@ -997,6 +1021,7 @@ HttpResponse PerformUploadStart(const std::string& api_key, size_t num_bytes)
     esp_http_client_set_header(client, "Content-Type", "application/json");
     esp_http_client_set_post_field(client, metadata, std::strlen(metadata));
 
+    LogHeapBeforeTls();
     const esp_err_t err = esp_http_client_perform(client);
     response.status_code = esp_http_client_get_status_code(client);
     if (err != ESP_OK) {
@@ -1010,6 +1035,7 @@ HttpResponse PerformUploadStart(const std::string& api_key, size_t num_bytes)
 HttpResponse PerformUploadFinalizePcmWav(const std::string& upload_url,
                                          const recording_service::RecordedClip& clip)
 {
+    OutboundAccessPointPause pause_ap;
     HttpResponse response = {};
 
     esp_http_client_config_t config = {};
@@ -1033,6 +1059,7 @@ HttpResponse PerformUploadFinalizePcmWav(const std::string& upload_url,
     esp_http_client_set_header(client, "X-Goog-Upload-Offset", "0");
     esp_http_client_set_header(client, "X-Goog-Upload-Command", "upload, finalize");
 
+    LogHeapBeforeTls();
     esp_err_t err = esp_http_client_open(client, total_bytes);
     if (err != ESP_OK) {
         response.error_code = "transport_error";
@@ -1448,6 +1475,9 @@ TranscriptionResult Transcribe(const recording_service::RecordedClip& clip)
     }
 
     const int64_t task_started_us = esp_timer_get_time();
+    // One pause across the upload start, the upload, and generateContent, so the
+    // soft-AP stays down for every handshake in this transcription.
+    OutboundAccessPointPause pause_ap;
 
     // 1. Start a resumable upload to obtain an upload URL.
     HttpResponse upload_start = PerformUploadStart(api_key, clip.wav_byte_count());
