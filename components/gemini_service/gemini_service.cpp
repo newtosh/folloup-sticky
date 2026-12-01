@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <strings.h>
 #include <utility>
 
@@ -24,10 +26,12 @@
 #include "esp_timer.h"
 #include "followup_task_config.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "nvs.h"
 #include "recording_service.h"
 #include "sdkconfig.h"
+#include "storage_service.h"
 #include "wifi_service.h"
 
 namespace gemini_service {
@@ -37,7 +41,22 @@ constexpr const char* kTag = "GeminiService";
 constexpr const char* kSettingsTag = "GeminiSettings";
 constexpr const char* kStorageNamespace = "gemini";
 constexpr const char* kStorageApiKey = "api_key";
-constexpr const char* kDefaultModelName = "models/gemini-2.5-flash-lite";
+constexpr const char* kStorageModel = "model";
+constexpr const char* kDefaultModelName = "models/gemini-3.5-flash-lite";
+constexpr const char* kRetiredModelName = "models/gemini-2.5-flash-lite";
+constexpr const char* kModelPrefix = "models/";
+// One model resource, not models.list. A single Model document is a few KB.
+constexpr size_t kMaxModelDocumentBytes = 8192;
+constexpr const char* kFallbackModels[] = {
+    "models/gemini-3.5-flash-lite",
+    "models/gemini-3.1-flash-lite",
+    "models/gemini-3.6-flash",
+};
+constexpr const char* kCycleModels[] = {
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+};
 constexpr const char* kGeminiApiBaseUrl = "https://generativelanguage.googleapis.com/v1beta/";
 constexpr const char* kPortalApiSettingsGeminiUri = "/api/settings/gemini";
 constexpr const char* kPortalApiSettingsGeminiResetUri = "/api/settings/gemini/reset";
@@ -64,6 +83,7 @@ struct AuthResult {
     std::string model_display_name;
     std::string error_code;
     std::string error_message;
+    std::string adopted_model;
 };
 
 struct HttpResponse {
@@ -130,11 +150,23 @@ bool s_initialized = false;
 bool s_network_connected = false;
 bool s_access_point_mode = false;
 bool s_request_in_flight = false;
+int64_t s_auth_backoff_until_us = 0;
+bool s_logged_ap_defer = false;
+bool s_auto_auth_waiting = false;
+esp_timer_handle_t s_auth_backoff_timer = nullptr;
+// mbedtls ssl_setup inbound buffer with this build's CBC + SHA-384 overhead:
+// 13 + 16384 + (16 IV + 48 MAC + 256 CBC padding) = 16717. Rounded up so a
+// SHA/header difference still fits. Taken from the ~23 KB hole before a BA
+// session can split it.
+constexpr size_t kTlsRecordBytes = 16912;
+uint8_t* s_tls_record = nullptr;
+std::atomic<bool> s_tls_record_in_use{false};
 bool s_auth_checked = false;
 bool s_authenticated = false;
 uint32_t s_auth_generation = 0;
 int s_last_http_status = 0;
 std::string s_stored_api_key;
+std::string s_model_name = kDefaultModelName;
 std::string s_last_status_message;
 std::string s_last_model_resource_name;
 std::string s_last_model_display_name;
@@ -247,6 +279,198 @@ bool ClearStoredApiKeyFromNvs()
     return true;
 }
 
+std::string ShortModelName(std::string_view resource)
+{
+    constexpr std::string_view prefix = "models/";
+    if (resource.size() >= prefix.size() && resource.compare(0, prefix.size(), prefix) == 0) {
+        return std::string(resource.substr(prefix.size()));
+    }
+    return std::string(resource);
+}
+
+bool IsRetiredModel(const std::string& stored)
+{
+    return stored.empty() || stored == kRetiredModelName || stored == "gemini-2.5-flash-lite";
+}
+
+bool NormalizeModelName(const std::string& raw, std::string* resource, std::string* error)
+{
+    std::string name = TrimCopy(raw);
+    if (name.compare(0, 7, kModelPrefix) == 0) {
+        name = name.substr(7);
+    }
+    if (name.empty() || name.size() > 64) {
+        if (error != nullptr) {
+            *error = "Invalid model_name";
+        }
+        return false;
+    }
+    for (unsigned char ch : name) {
+        if (std::isalnum(ch) == 0 && ch != '.' && ch != '_' && ch != '-') {
+            if (error != nullptr) {
+                *error = "Invalid model_name";
+            }
+            return false;
+        }
+    }
+    if (resource != nullptr) {
+        *resource = std::string(kModelPrefix) + name;
+    }
+    return true;
+}
+
+bool SaveStoredModel(const std::string& resource)
+{
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kStorageNamespace, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(kSettingsTag, "Failed to open Gemini NVS namespace for model: %s",
+                 esp_err_to_name(err));
+        return false;
+    }
+    err = nvs_set_str(handle, kStorageModel, resource.c_str());
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(kSettingsTag, "Failed to save Gemini model: %s", esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+void CommitAdoptedModel(void* raw)
+{
+    std::unique_ptr<std::string> model(static_cast<std::string*>(raw));
+    if (model == nullptr) {
+        return;
+    }
+    (void)SaveStoredModel(*model);
+}
+
+// Writes the new model and commits it before the old string is used. Same key,
+// no erase. A second boot that already has the new value does not write again.
+std::string LoadAndMigrateModel()
+{
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kStorageNamespace, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(kSettingsTag, "Gemini model NVS open failed: %s", esp_err_to_name(err));
+        return kDefaultModelName;
+    }
+    const std::string stored = TrimCopy(ReadNvsString(handle, kStorageModel));
+    std::string resource = kDefaultModelName;
+    const bool migrate = IsRetiredModel(stored) || !NormalizeModelName(stored, &resource, nullptr);
+    if (!migrate && resource == stored) {
+        nvs_close(handle);
+        return resource;
+    }
+    if (migrate) {
+        resource = kDefaultModelName;
+    }
+    err = nvs_set_str(handle, kStorageModel, resource.c_str());
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(kSettingsTag, "Gemini model migration did not commit: %s", esp_err_to_name(err));
+        return resource;
+    }
+    ESP_LOGI(kSettingsTag, "Gemini model migrated: %s -> %s",
+             stored.empty() ? "<empty>" : stored.c_str(), resource.c_str());
+    return resource;
+}
+
+std::string GetEffectiveModelNameLocked()
+{
+    return s_model_name.empty() ? std::string(kDefaultModelName) : s_model_name;
+}
+
+struct ModelDocument {
+    bool parsed = false;
+    bool generate_content = false;
+    std::string name;
+    std::string display_name;
+};
+
+std::string JsonStringFieldIn(const char* json, const char* key)
+{
+    if (json == nullptr || key == nullptr) {
+        return {};
+    }
+    const std::string pattern = std::string("\"") + key + "\"";
+    const char* found = std::strstr(json, pattern.c_str());
+    if (found == nullptr) {
+        return {};
+    }
+    const char* colon = std::strchr(found + pattern.size(), ':');
+    if (colon == nullptr) {
+        return {};
+    }
+    const char* open = std::strchr(colon + 1, '"');
+    if (open == nullptr) {
+        return {};
+    }
+    std::string value;
+    for (const char* cursor = open + 1; *cursor != '\0'; ++cursor) {
+        if (*cursor == '\\' && cursor[1] != '\0') {
+            value.push_back(cursor[1]);
+            ++cursor;
+            continue;
+        }
+        if (*cursor == '"') {
+            break;
+        }
+        value.push_back(*cursor);
+    }
+    return value;
+}
+
+bool MethodsIncludeGenerateContent(const char* json)
+{
+    const char* key = std::strstr(json, "\"supportedGenerationMethods\"");
+    if (key == nullptr) {
+        return false;
+    }
+    const char* open = std::strchr(key, '[');
+    if (open == nullptr) {
+        return false;
+    }
+    const char* close = std::strchr(open, ']');
+    if (close == nullptr) {
+        return false;
+    }
+    const char* found = std::strstr(open, "\"generateContent\"");
+    return found != nullptr && found < close;
+}
+
+ModelDocument ParseModelDocument(const std::string& body)
+{
+    ModelDocument document = {};
+    if (body.size() > kMaxModelDocumentBytes) {
+        ESP_LOGW(kTag, "Gemini model document is %u bytes; not parsing",
+                 static_cast<unsigned>(body.size()));
+        return document;
+    }
+    char* copy = static_cast<char*>(
+        heap_caps_malloc(body.size() + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (copy == nullptr) {
+        ESP_LOGW(kTag, "PSRAM copy of the model document failed (%u bytes)",
+                 static_cast<unsigned>(body.size()));
+        return document;
+    }
+    std::memcpy(copy, body.data(), body.size());
+    copy[body.size()] = '\0';
+    document.parsed = true;
+    document.generate_content = MethodsIncludeGenerateContent(copy);
+    document.name = JsonStringFieldIn(copy, "name");
+    document.display_name = JsonStringFieldIn(copy, "displayName");
+    heap_caps_free(copy);
+    return document;
+}
+
 std::string GetSdkConfigApiKey()
 {
 #if defined(CONFIG_FOLLOWUP_GEMINI_API_KEY)
@@ -307,7 +531,7 @@ Snapshot BuildSnapshotLocked()
     snapshot.settings.has_sdkconfig_api_key = !sdkconfig_api_key.empty();
     snapshot.settings.api_key_source = GetApiKeySourceLocked();
     snapshot.settings.api_key_last4 = GetApiKeyLast4Locked();
-    snapshot.settings.model_name = kDefaultModelName;
+    snapshot.settings.model_name = GetEffectiveModelNameLocked();
 
     snapshot.runtime.initialized = s_initialized;
     snapshot.runtime.ready = configured && s_authenticated;
@@ -433,6 +657,26 @@ void LogTlsHeap(const char* when)
     ESP_LOGI(kTag, "%s: internal_free=%u largest=%u", when, internal_free, largest);
 }
 
+bool TlsRecordAvailable()
+{
+    return s_tls_record != nullptr && !s_tls_record_in_use.load();
+}
+
+bool InternalHoleFitsRecord()
+{
+    return heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >=
+           kTlsRecordBytes;
+}
+
+void MbedtlsFree(void* ptr)
+{
+    if (ptr != nullptr && ptr == s_tls_record) {
+        s_tls_record_in_use.store(false);
+        return;
+    }
+    heap_caps_free(ptr);
+}
+
 // Record buffers (the ~16.7 KB inbound one) stay in internal RAM. RSA bignum
 // tables during bundle verify are smaller than that and were failing with
 // MPI_ALLOC_FAILED once the record buffer split the largest internal hole, so
@@ -445,7 +689,20 @@ void* MbedtlsCalloc(size_t count, size_t size)
     const size_t bytes = count * size;
     constexpr size_t kInternalRecordMin = 12 * 1024;
     if (bytes >= kInternalRecordMin) {
-        return heap_caps_calloc(count, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        LogTlsHeap("Before ssl_setup alloc");
+        ESP_LOGI(kTag, "ssl_setup alloc request=%u reserve=%u",
+                 static_cast<unsigned>(bytes),
+                 static_cast<unsigned>(s_tls_record != nullptr ? kTlsRecordBytes : 0));
+        if (s_tls_record != nullptr && bytes <= kTlsRecordBytes &&
+            !s_tls_record_in_use.exchange(true)) {
+            std::memset(s_tls_record, 0, bytes);
+            LogTlsHeap("After ssl_setup alloc (reserved)");
+            return s_tls_record;
+        }
+        void* memory = heap_caps_calloc(count, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        LogTlsHeap(memory != nullptr ? "After ssl_setup alloc (heap)"
+                                     : "After ssl_setup alloc failed");
+        return memory;
     }
     void* memory = heap_caps_calloc(count, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (memory == nullptr) {
@@ -458,7 +715,7 @@ void InstallMbedtlsAllocator()
 {
     static std::once_flag once;
     std::call_once(once, [] {
-        mbedtls_platform_set_calloc_free(&MbedtlsCalloc, &heap_caps_free);
+        mbedtls_platform_set_calloc_free(&MbedtlsCalloc, &MbedtlsFree);
     });
 }
 
@@ -514,27 +771,78 @@ AuthResult Authenticate(const std::string& api_key, const std::string& model_nam
         return result;
     }
 
-    cJSON* root = cJSON_ParseWithLength(http.body.c_str(), http.body.size());
     if (http.status_code >= 200 && http.status_code < 300) {
-        result.success = true;
-        result.model_resource_name = JsonStringField(root, "name");
-        result.model_display_name = JsonStringField(root, "displayName");
-        if (root != nullptr) {
-            cJSON_Delete(root);
+        const ModelDocument document = ParseModelDocument(http.body);
+        const bool generate_content = document.parsed && document.generate_content;
+        ESP_LOGI(kTag, "Gemini model check: model=%s http=%d generateContent=%d",
+                 model_name.c_str(), http.status_code, generate_content ? 1 : 0);
+        if (!generate_content) {
+            result.error_code = document.parsed ? "model_method_missing" : "model_document_unparsed";
+            result.error_message = document.parsed
+                                        ? "supportedGenerationMethods has no generateContent"
+                                        : "Gemini model document was not parsed";
+            return result;
         }
+        result.success = true;
+        result.model_resource_name = document.name.empty() ? model_name : document.name;
+        result.model_display_name = document.display_name;
         return result;
     }
 
+    cJSON* root = cJSON_ParseWithLength(http.body.c_str(), http.body.size());
     PopulateHttpError(root, http, &result.error_code, &result.error_message);
     if (root != nullptr) {
         cJSON_Delete(root);
     }
+    if (http.status_code == 404) {
+        result.error_code = "model_unavailable";
+    }
+    ESP_LOGW(kTag, "Gemini model check: model=%s http=%d generateContent=0",
+             model_name.c_str(), http.status_code);
     return result;
 }
+
+bool ModelCheckFailed(const AuthResult& result)
+{
+    return !result.success &&
+           (result.http_status == 404 || result.error_code == "model_method_missing" ||
+            result.error_code == "model_unavailable");
+}
+
+AuthResult AuthenticateWithFallback(const std::string& api_key, const std::string& model_name)
+{
+    AuthResult result = Authenticate(api_key, model_name);
+    if (!ModelCheckFailed(result)) {
+        return result;
+    }
+    bool tried = false;
+    for (const char* candidate : kFallbackModels) {
+        if (candidate == nullptr || model_name == candidate) {
+            continue;
+        }
+        tried = true;
+        ESP_LOGI(kTag, "Gemini model fallback try %s", candidate);
+        AuthResult next = Authenticate(api_key, candidate);
+        if (next.success) {
+            next.adopted_model = candidate;
+            ESP_LOGW(kTag, "Gemini model fallback picked %s (configured %s unavailable)",
+                     candidate, model_name.c_str());
+            return next;
+        }
+    }
+    if (tried) {
+        ESP_LOGW(kTag, "Gemini model fallback found none for %s", model_name.c_str());
+    }
+    return result;
+}
+
+void ArmAuthDelay(int64_t delay_us, const char* why);
+void ArmAuthLinkDropBackoff();
 
 void CompleteAuthentication(uint32_t generation, const AuthResult& result)
 {
     bool stale_result = false;
+    bool alloc_failed = false;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         if (generation != s_auth_generation) {
@@ -542,16 +850,45 @@ void CompleteAuthentication(uint32_t generation, const AuthResult& result)
         }
         if (!stale_result) {
             s_request_in_flight = false;
-            s_auth_checked = true;
             s_last_http_status = result.http_status;
 
-            if (!result.success) {
+            alloc_failed =
+                result.error_message.find("-0x7F00") != std::string::npos ||
+                result.error_message.find("SSL_ALLOC_FAILED") != std::string::npos ||
+                result.error_code == "SSL_ALLOC_FAILED";
+            if (!result.success && alloc_failed) {
+                // Keep retrying quietly. A hard error here is what the device
+                // showed when the record buffer no longer fit.
                 s_authenticated = false;
-                s_last_status_message = "Authentication failed";
+                s_auth_checked = false;
+                s_last_status_message = "Waiting for memory";
+                ClearLastErrorLocked();
+            } else if (!result.success) {
+                s_auth_checked = true;
+                s_authenticated = false;
                 s_last_model_resource_name.clear();
                 s_last_model_display_name.clear();
-                SetLastErrorLocked(result.error_code.c_str(), result.error_message.c_str());
+                if (ModelCheckFailed(result)) {
+                    const std::string shown = ShortModelName(GetEffectiveModelNameLocked());
+                    s_last_status_message = "Gemini model unavailable: " + shown;
+                    SetLastErrorLocked("model_unavailable", s_last_status_message.c_str());
+                } else {
+                    s_last_status_message = "Authentication failed";
+                    SetLastErrorLocked(result.error_code.c_str(), result.error_message.c_str());
+                }
             } else {
+                if (!result.adopted_model.empty()) {
+                    // Use it now. The NVS commit cannot run on this PSRAM stack.
+                    s_model_name = result.adopted_model;
+                    auto* adopted = new (std::nothrow) std::string(result.adopted_model);
+                    if (adopted == nullptr ||
+                        storage_service::Defer(&CommitAdoptedModel, adopted) != ESP_OK) {
+                        delete adopted;
+                        ESP_LOGW(kTag, "Gemini model fallback was not stored: %s",
+                                 result.adopted_model.c_str());
+                    }
+                }
+                s_auth_checked = true;
                 s_authenticated = true;
                 s_last_model_resource_name = result.model_resource_name;
                 s_last_model_display_name = result.model_display_name;
@@ -562,6 +899,10 @@ void CompleteAuthentication(uint32_t generation, const AuthResult& result)
             }
         }
     }
+    if (!stale_result && alloc_failed) {
+        LogTlsHeap("Auth alloc failed");
+        ArmAuthDelay(5LL * 1000 * 1000, "ssl_setup alloc");
+    }
 
     if (stale_result) {
         ESP_LOGI(kTag, "Ignoring stale Gemini authentication result for generation %lu",
@@ -570,6 +911,15 @@ void CompleteAuthentication(uint32_t generation, const AuthResult& result)
     }
 
     if (!result.success) {
+        bool link_down = false;
+        {
+            std::lock_guard<std::mutex> lock(s_mutex);
+            link_down = !s_network_connected;
+        }
+        if (link_down) {
+            ESP_LOGW(kTag, "Gemini authentication failed because the link dropped; backing off 30 s");
+            ArmAuthLinkDropBackoff();
+        }
         ESP_LOGW(kTag, "Gemini authentication failed: http=%d code=%s message=%s",
                  result.http_status,
                  result.error_code.empty() ? "http_error" : result.error_code.c_str(),
@@ -597,28 +947,123 @@ void AuthenticationTask(void* arg)
             .model_display_name = {},
             .error_code = "task_context_missing",
             .error_message = "Gemini authentication task context missing",
+            .adopted_model = {},
         });
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
         return;
     }
 
     // Notify from this stack (8192 words), not from whoever queued the auth.
     Notify();
-    const AuthResult result = Authenticate(context->api_key, context->model_name);
+    const AuthResult result = AuthenticateWithFallback(context->api_key, context->model_name);
     CompleteAuthentication(context->generation, result);
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
+}
+
+void ArmAuthDelay(int64_t delay_us, const char* why);
+
+void TryAutoAuthentication()
+{
+    bool ready = false;
+    bool defer_ap = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        ready = ShouldStartAuthenticationLocked();
+        defer_ap = ready && s_access_point_mode;
+        s_auth_backoff_until_us = 0;
+    }
+    if (!ready) {
+        return;
+    }
+    if (defer_ap) {
+        ESP_LOGI(kTag, "Deferring Gemini authentication until the soft-AP is off");
+        return;
+    }
+    if (!TlsRecordAvailable() && !InternalHoleFitsRecord()) {
+        LogTlsHeap("Auth delayed, largest below record buffer");
+        ArmAuthDelay(5LL * 1000 * 1000, "record buffer");
+        return;
+    }
+    LogTlsHeap("Auth start");
+    (void)BeginAuthentication();
 }
 
 void MaybeBeginAuthentication()
 {
-    bool should_start = false;
+    bool ready = false;
+    bool defer_ap = false;
+    bool already = false;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        should_start = ShouldStartAuthenticationLocked();
+        ready = ShouldStartAuthenticationLocked();
+        const bool backoff = s_auth_backoff_until_us != 0 &&
+                             esp_timer_get_time() < s_auth_backoff_until_us;
+        defer_ap = ready && s_access_point_mode;
+        already = ready && (backoff || s_auto_auth_waiting);
+        if (!s_access_point_mode) {
+            s_logged_ap_defer = false;
+        }
     }
-    if (should_start) {
-        (void)BeginAuthentication();
+    if (!ready) {
+        return;
     }
+    if (defer_ap) {
+        if (!s_logged_ap_defer) {
+            s_logged_ap_defer = true;
+            ESP_LOGI(kTag, "Deferring Gemini authentication until the soft-AP is off");
+        }
+        return;
+    }
+    if (already) {
+        return;
+    }
+    // DHCP has finished by GOT_IP. Give NTP and the BA sessions a few seconds
+    // before the handshake instead of starting on the IP event itself.
+    ArmAuthDelay(4LL * 1000 * 1000, "link settle");
+}
+
+void OnAuthBackoffElapsed(void*)
+{
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_auto_auth_waiting = false;
+    }
+    ESP_LOGI(kTag, "Gemini auth wait elapsed");
+    TryAutoAuthentication();
+}
+
+void ArmAuthDelay(int64_t delay_us, const char* why)
+{
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_auto_auth_waiting = true;
+        s_auth_backoff_until_us = esp_timer_get_time() + delay_us;
+    }
+    if (s_auth_backoff_timer == nullptr) {
+        esp_timer_create_args_t args = {
+            .callback = OnAuthBackoffElapsed,
+            .arg = nullptr,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "gemini_auth_backoff",
+            .skip_unhandled_events = true,
+        };
+        if (esp_timer_create(&args, &s_auth_backoff_timer) != ESP_OK) {
+            ESP_LOGW(kTag, "Could not create the Gemini auth backoff timer");
+            return;
+        }
+    }
+    esp_timer_stop(s_auth_backoff_timer);
+    if (esp_timer_start_once(s_auth_backoff_timer, static_cast<uint64_t>(delay_us)) != ESP_OK) {
+        ESP_LOGW(kTag, "Could not start the Gemini auth backoff timer");
+        return;
+    }
+    ESP_LOGI(kTag, "Deferring Gemini authentication %d s (%s)",
+             static_cast<int>(delay_us / (1000 * 1000)), why != nullptr ? why : "");
+}
+
+void ArmAuthLinkDropBackoff()
+{
+    ArmAuthDelay(30LL * 1000 * 1000, "link drop");
 }
 
 std::string ReadRequestBody(httpd_req_t* request)
@@ -744,6 +1189,18 @@ bool ParsePatchBody(const std::string& body, SettingsPatch* patch, std::string* 
     } else if (api_key != nullptr && !cJSON_IsNull(api_key)) {
         if (error != nullptr) {
             *error = "Invalid api_key";
+        }
+        cJSON_Delete(root);
+        return false;
+    }
+
+    cJSON* model_name = cJSON_GetObjectItemCaseSensitive(root, "model_name");
+    if (cJSON_IsString(model_name) && model_name->valuestring != nullptr) {
+        patch->has_model_name = true;
+        patch->model_name = model_name->valuestring;
+    } else if (model_name != nullptr && !cJSON_IsNull(model_name)) {
+        if (error != nullptr) {
+            *error = "Invalid model_name";
         }
         cJSON_Delete(root);
         return false;
@@ -1203,6 +1660,25 @@ uint32_t ResolveUploadChunkCount(const recording_service::RecordedClip& clip)
 
 }  // namespace
 
+void ReserveTlsRecordBuffer()
+{
+    if (s_tls_record != nullptr) {
+        return;
+    }
+    LogTlsHeap("Before TLS record reserve");
+    s_tls_record = static_cast<uint8_t*>(
+        heap_caps_malloc(kTlsRecordBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (s_tls_record == nullptr) {
+        ESP_LOGW(kTag, "TLS record reserve failed (%u bytes)",
+                 static_cast<unsigned>(kTlsRecordBytes));
+    } else {
+        std::memset(s_tls_record, 0, kTlsRecordBytes);
+        ESP_LOGI(kTag, "Reserved %u-byte TLS record buffer",
+                 static_cast<unsigned>(kTlsRecordBytes));
+    }
+    LogTlsHeap("After TLS record reserve");
+}
+
 esp_err_t Init()
 {
     InstallMbedtlsAllocator();
@@ -1214,6 +1690,7 @@ esp_err_t Init()
         }
 
         s_stored_api_key = LoadStoredApiKey();
+        s_model_name = LoadAndMigrateModel();
         s_last_status_message =
             GetEffectiveApiKeyLocked().empty()
                 ? "No Gemini API key configured"
@@ -1223,12 +1700,13 @@ esp_err_t Init()
         snapshot = BuildSnapshotLocked();
     }
 
-    ESP_LOGI(kTag, "Gemini service initialized: configured=%d source=%s key_last4=%s",
+    ESP_LOGI(kTag, "Gemini service initialized: configured=%d source=%s key_last4=%s model=%s",
              snapshot.settings.configured ? 1 : 0,
              ApiKeySourceName(snapshot.settings.api_key_source),
              snapshot.settings.api_key_last4.empty()
                  ? "none"
-                 : snapshot.settings.api_key_last4.c_str());
+                 : snapshot.settings.api_key_last4.c_str(),
+             snapshot.settings.model_name.c_str());
     Notify();
     MaybeBeginAuthentication();
     return ESP_OK;
@@ -1255,10 +1733,11 @@ Result ApplySettingsPatch(const SettingsPatch& patch)
         std::lock_guard<std::mutex> lock(s_mutex);
         if (!s_initialized) {
             s_stored_api_key = LoadStoredApiKey();
+            s_model_name = LoadAndMigrateModel();
             s_initialized = true;
         }
 
-        if (!patch.has_api_key) {
+        if (!patch.has_api_key && !patch.has_model_name) {
             return {
                 .success = false,
                 .validation_error = true,
@@ -1269,29 +1748,57 @@ Result ApplySettingsPatch(const SettingsPatch& patch)
             };
         }
 
-        const std::string trimmed = TrimCopy(patch.api_key);
-        if (trimmed.empty()) {
-            return {
-                .success = false,
-                .validation_error = true,
-                .status_code = 400,
-                .field = "api_key",
-                .error_code = "invalid_api_key",
-                .message = "Gemini API key is required",
-            };
+        std::string model_resource;
+        if (patch.has_model_name) {
+            std::string model_error;
+            if (!NormalizeModelName(patch.model_name, &model_resource, &model_error)) {
+                return {
+                    .success = false,
+                    .validation_error = true,
+                    .status_code = 400,
+                    .field = "model_name",
+                    .error_code = "invalid_model_name",
+                    .message = model_error.empty() ? "Invalid model_name" : model_error,
+                };
+            }
+            if (!SaveStoredModel(model_resource)) {
+                SetLastErrorLocked("nvs_write_failed", "Failed to store Gemini model");
+                save_failed = true;
+            } else {
+                s_model_name = model_resource;
+            }
         }
 
-        if (!SaveStoredApiKey(trimmed)) {
-            SetLastErrorLocked("nvs_write_failed", "Failed to store Gemini API key");
-            save_failed = true;
-        } else {
-            s_stored_api_key = trimmed;
+        std::string trimmed;
+        if (!save_failed && patch.has_api_key) {
+            trimmed = TrimCopy(patch.api_key);
+            if (trimmed.empty()) {
+                return {
+                    .success = false,
+                    .validation_error = true,
+                    .status_code = 400,
+                    .field = "api_key",
+                    .error_code = "invalid_api_key",
+                    .message = "Gemini API key is required",
+                };
+            }
+            if (!SaveStoredApiKey(trimmed)) {
+                SetLastErrorLocked("nvs_write_failed", "Failed to store Gemini API key");
+                save_failed = true;
+            } else {
+                s_stored_api_key = trimmed;
+            }
+        }
+
+        if (!save_failed) {
             ++s_auth_generation;
             s_request_in_flight = false;
             s_auth_checked = false;
             s_authenticated = false;
             s_last_http_status = 0;
-            s_last_status_message = "Gemini API key stored";
+            s_last_status_message = patch.has_model_name && !patch.has_api_key
+                                        ? "Gemini model stored"
+                                        : "Gemini API key stored";
             s_last_model_resource_name.clear();
             s_last_model_display_name.clear();
             ClearLastErrorLocked();
@@ -1313,7 +1820,7 @@ Result ApplySettingsPatch(const SettingsPatch& patch)
 
     Notify();
     if (should_start_auth) {
-        (void)BeginAuthentication();
+        MaybeBeginAuthentication();
     }
     return {
         .success = true,
@@ -1321,8 +1828,25 @@ Result ApplySettingsPatch(const SettingsPatch& patch)
         .status_code = 200,
         .field = {},
         .error_code = {},
-        .message = "Gemini API key stored",
+        .message = patch.has_model_name && !patch.has_api_key ? "Gemini model stored"
+                                                             : "Gemini API key stored",
     };
+}
+
+Result CycleStoredModel()
+{
+    const std::string current = ShortModelName(GetEffectiveModelName());
+    size_t next = 0;
+    for (size_t i = 0; i < std::size(kCycleModels); ++i) {
+        if (current == kCycleModels[i]) {
+            next = (i + 1) % std::size(kCycleModels);
+            break;
+        }
+    }
+    SettingsPatch patch = {};
+    patch.has_model_name = true;
+    patch.model_name = kCycleModels[next];
+    return ApplySettingsPatch(patch);
 }
 
 Result ClearStoredApiKey()
@@ -1333,6 +1857,7 @@ Result ClearStoredApiKey()
         std::lock_guard<std::mutex> lock(s_mutex);
         if (!s_initialized) {
             s_stored_api_key = LoadStoredApiKey();
+            s_model_name = LoadAndMigrateModel();
             s_initialized = true;
         }
 
@@ -1367,7 +1892,7 @@ Result ClearStoredApiKey()
     }
 
     if (should_start_auth) {
-        (void)BeginAuthentication();
+        MaybeBeginAuthentication();
     }
     return {
         .success = true,
@@ -1393,7 +1918,8 @@ std::string GetEffectiveApiKey()
 
 std::string GetEffectiveModelName()
 {
-    return kDefaultModelName;
+    std::lock_guard<std::mutex> lock(s_mutex);
+    return GetEffectiveModelNameLocked();
 }
 
 TextResult GenerateText(const std::string& prompt)
@@ -1598,6 +2124,11 @@ TranscriptionResult Transcribe(const recording_service::RecordedClip& clip)
 
 bool BeginAuthentication()
 {
+    if (!TlsRecordAvailable() && !InternalHoleFitsRecord()) {
+        LogTlsHeap("Auth not started, largest below record buffer");
+        ArmAuthDelay(5LL * 1000 * 1000, "record buffer");
+        return false;
+    }
     std::string api_key;
     std::string model_name;
     ApiKeySource api_key_source = ApiKeySource::kNone;
@@ -1610,6 +2141,7 @@ bool BeginAuthentication()
         std::lock_guard<std::mutex> lock(s_mutex);
         if (!s_initialized) {
             s_stored_api_key = LoadStoredApiKey();
+            s_model_name = LoadAndMigrateModel();
             s_initialized = true;
         }
         if (s_request_in_flight) {
@@ -1640,7 +2172,7 @@ bool BeginAuthentication()
             s_last_model_resource_name.clear();
             s_last_model_display_name.clear();
             ClearLastErrorLocked();
-            model_name = GetEffectiveModelName();
+            model_name = GetEffectiveModelNameLocked();
             api_key_source = GetApiKeySourceLocked();
             api_key_last4 = GetApiKeyLast4Locked();
             auth_generation = ++s_auth_generation;
@@ -1664,14 +2196,25 @@ bool BeginAuthentication()
         task_alloc_failed = true;
     } else {
         TaskHandle_t task_handle = nullptr;
-        const BaseType_t created = xTaskCreatePinnedToCore(
+        // ESP-IDF stack depths are bytes for both create APIs. The stack is
+        // PSRAM so it does not need the internal hole the TLS record buffer owns.
+        constexpr uint32_t kAuthTaskStackBytes = kAuthTaskStackWords;
+        const unsigned internal_free = static_cast<unsigned>(
+            heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        const unsigned largest = static_cast<unsigned>(
+            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        ESP_LOGI(kTag,
+                 "Creating gemini_auth stack %u bytes caps=SPIRAM|8BIT internal_free=%u largest=%u",
+                 static_cast<unsigned>(kAuthTaskStackBytes), internal_free, largest);
+        const BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
             AuthenticationTask,
             "gemini_auth",
-            kAuthTaskStackWords,
+            kAuthTaskStackBytes,
             context.get(),
             followup_task_config::kPriorityGemini,
             &task_handle,
-            followup_task_config::kSystemCore);
+            followup_task_config::kSystemCore,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (created != pdPASS || task_handle == nullptr) {
             task_start_failed = true;
         } else {

@@ -1,5 +1,7 @@
 #include "page_input_runtime.h"
 
+#include <string_view>
+
 #include "epaper_ui/toast.h"
 
 #include "feedback_service.h"
@@ -289,6 +291,23 @@ ButtonResult ApplySettingsActivateResult(const settings_page_interactions::Activ
         const wifi_service::UiState state = wifi_service::GetUiState();
         wifi_service::SetAccessPointEnabled(!state.access_point_mode);
     };
+    callbacks.cycle_gemini_model = []() {
+        const gemini_service::Result cycled = gemini_service::CycleStoredModel();
+        epaper_ui::ToastState toast = {};
+        toast.visible = true;
+        if (cycled.success) {
+            std::string name = gemini_service::GetSnapshot().settings.model_name;
+            constexpr std::string_view prefix = "models/";
+            if (name.compare(0, prefix.size(), prefix) == 0) {
+                name.erase(0, prefix.size());
+            }
+            toast.body_text = "Gemini model: " + name;
+        } else {
+            toast.body_text = "Couldn't save the model";
+        }
+        (void)overlay_runtime::ShowToastForDuration(toast, 2000);
+        ApplySettingsPageStateUpdate(display_service::RefreshMode::kPartial);
+    };
     callbacks.clear_gemini_key = []() {
         const gemini_service::SettingsSnapshot gemini = gemini_service::GetSnapshot().settings;
         epaper_ui::ToastState toast = {};
@@ -405,6 +424,10 @@ ButtonResult ApplyWifiActivateResult(const wifi_page_interactions::ActivateResul
                 return;
             }
             (void)wifi_service::ConnectToNetwork(ssid, password, true);
+    };
+    callbacks.forget_selected_network = [](const std::string& ssid) {
+        (void)wifi_service::ForgetKnownNetwork(ssid);
+        ApplyWifiPageStateUpdate(display_service::RefreshMode::kFull);
     };
     wifi_page_interactions::ApplyPrimaryActivateResult(activation, callbacks);
     if (result.footer_item != footer_runtime::FooterFocusItem::kNone) {
@@ -1764,7 +1787,7 @@ ButtonResult HandleButtonEventForCurrentScreen(const button_service::ButtonEvent
         result.footer_item = footer_runtime::FooterFocusItem::kTodos;
     }
     // Back chevrons on Settings' child pages (Wi-Fi network, Time setting): up one level, the
-    // same as FN double-click. app_shell owns the parent mapping.
+    // same as ACTION double-click. app_shell owns the parent mapping.
     if (!result.handled && button_service::IsPrimaryButton(event.button) &&
         event.event == button_service::ButtonEvent::kSingleClick &&
         ((screen == display_service::ScreenId::kWifi && wifi_page_runtime::IsBackFocused()) ||

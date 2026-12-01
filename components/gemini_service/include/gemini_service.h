@@ -56,6 +56,8 @@ struct Event {
 struct SettingsPatch {
     bool has_api_key = false;
     std::string api_key;
+    bool has_model_name = false;
+    std::string model_name;
 };
 
 struct Result {
@@ -118,6 +120,8 @@ Snapshot GetSnapshot();
 
 Result ApplySettingsPatch(const SettingsPatch& patch);
 Result ClearStoredApiKey();
+// Steps the on-device model through the short built-in list and stores it.
+Result CycleStoredModel();
 
 bool HasApiKey();
 std::string GetEffectiveApiKey();
@@ -138,6 +142,9 @@ bool IsDnsFailure(const LastFailure& failure);
 // True when TLS setup failed for lack of memory (mbedtls_ssl_setup -0x7F00).
 bool IsTlsMemoryFailure(const LastFailure& failure);
 void SetNetworkState(bool connected, bool access_point_mode);
+// Take the inbound TLS record buffer from the large internal hole before Wi-Fi
+// association splits it. Safe to call once; later calls do nothing.
+void ReserveTlsRecordBuffer();
 void RegisterPortalRoutes(httpd_handle_t server);
 
 const char* ApiKeySourceName(ApiKeySource source);

@@ -39,7 +39,63 @@
             hidden
           ></div>
 
+          <div id="savedNetworks" class="saved-networks"></div>
           <ui-network-list id="networkList"></ui-network-list>
+          <style>
+            .saved-networks { margin: 0 0 12px; font: 16px/1.4 sans-serif; }
+            .saved-networks__title { margin: 0 0 8px; font-weight: 600; }
+            .saved-networks__row {
+              display: flex; justify-content: space-between; align-items: center;
+              gap: 8px; padding: 8px 0; border-bottom: 1px solid #ddd;
+            }
+            .saved-networks button { font: inherit; }
+          </style>
+          <script>
+            async function refreshSavedNetworks() {
+              const root = document.getElementById('savedNetworks');
+              if (!root) return;
+              try {
+                const response = await fetch('/api/status');
+                const data = await response.json();
+                const saved = Array.isArray(data.saved) ? data.saved : [];
+                root.replaceChildren();
+                const title = document.createElement('p');
+                title.className = 'saved-networks__title';
+                title.textContent = 'Saved networks';
+                root.append(title);
+                if (saved.length === 0) {
+                  const empty = document.createElement('p');
+                  empty.textContent = 'None saved yet. Connecting adds a network.';
+                  root.append(empty);
+                  return;
+                }
+                for (const item of saved) {
+                  const row = document.createElement('div');
+                  row.className = 'saved-networks__row';
+                  const name = document.createElement('span');
+                  const connected = data.connected === true && data.ssid === item.ssid;
+                  name.textContent = connected ? item.ssid + ' (connected)' : item.ssid;
+                  const button = document.createElement('button');
+                  button.type = 'button';
+                  button.textContent = 'Forget';
+                  button.addEventListener('click', async () => {
+                    await fetch('/api/forget', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ ssid: item.ssid }),
+                    });
+                    refreshSavedNetworks();
+                  });
+                  row.append(name, button);
+                  root.append(row);
+                }
+              } catch (error) {
+                console.error(error);
+              }
+            }
+            refreshSavedNetworks();
+            window.setInterval(refreshSavedNetworks, 5000);
+          </script>
 
           <div class="wifi-connection-form">
             <ui-input
@@ -75,6 +131,13 @@
               autocomplete="off"
               inputmode="text"
             ></ui-input>
+            <ui-input
+              id="geminiModelInput"
+              label="Model"
+              placeholder="gemini-3.5-flash-lite"
+              autocomplete="off"
+              inputmode="text"
+            ></ui-input>
 
             <ui-button
               slot="footer"
@@ -82,6 +145,13 @@
               variant="secondary"
             >
               Clear
+            </ui-button>
+            <ui-button
+              slot="footer"
+              id="geminiModelSaveBtn"
+              variant="secondary"
+            >
+              Save model
             </ui-button>
             <ui-button
               slot="footer"
@@ -147,6 +217,50 @@
       id="statusToast"
       aria-label="Status notification"
     ></ui-toast>
+
+    <script>
+      const geminiModelInput = document.getElementById('geminiModelInput');
+      const geminiModelSaveBtn = document.getElementById('geminiModelSaveBtn');
+      function geminiModelShort(name) {
+        return typeof name === 'string' && name.indexOf('models/') === 0
+          ? name.slice(7)
+          : name || '';
+      }
+      async function loadGeminiModel() {
+        try {
+          const response = await fetch('/api/settings/gemini');
+          const data = await response.json();
+          geminiModelInput.value = geminiModelShort(
+            data.settings && data.settings.model_name
+          );
+        } catch (error) {
+          console.error('Gemini model load failed:', error);
+        }
+      }
+      geminiModelSaveBtn.addEventListener('click', async () => {
+        const model = (geminiModelInput.value || '').trim();
+        if (!model) {
+          return;
+        }
+        geminiModelSaveBtn.disabled = true;
+        try {
+          const response = await fetch('/api/settings/gemini', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model_name: model }),
+          });
+          const data = await response.json();
+          if (data.settings && data.settings.model_name) {
+            geminiModelInput.value = geminiModelShort(data.settings.model_name);
+          }
+        } catch (error) {
+          console.error('Gemini model save failed:', error);
+        } finally {
+          geminiModelSaveBtn.disabled = false;
+        }
+      });
+      loadGeminiModel();
+    </script>
 
   </body>
 </html>

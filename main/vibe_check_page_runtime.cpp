@@ -8,9 +8,11 @@
 #include <vector>
 
 #include "epaper_ui/vibe_check_page.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "followup_task_config.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "overlay_runtime.h"
 #include "page_navigation/page_focus_projection.h"
@@ -43,7 +45,7 @@ void TranscribeWorker(void* arg)
         (void)recording_session_service::BeginArchivedTranscription(*recording_id);
     }
     s_transcribe_worker_active.store(false, std::memory_order_release);
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 void AdvanceInteractionGenerationLocked()
@@ -338,6 +340,11 @@ void TranscribeCurrentIdea()
         recording_id = s_coordinator.current_recording_id();
     }
     if (recording_id.empty()) {
+        ESP_LOGW(kTag, "RequestTranscribe: empty recording_id");
+        epaper_ui::ToastState toast = {};
+        toast.visible = true;
+        toast.body_text = "Hold ACTION to record first";
+        (void)overlay_runtime::ShowToastForDuration(toast, 2500);
         return;
     }
 
@@ -351,13 +358,27 @@ void TranscribeCurrentIdea()
         return;  // a re-transcribe is already running
     }
     auto* recording_id_arg = new std::string(std::move(recording_id));
-    const BaseType_t created = xTaskCreatePinnedToCore(
-        TranscribeWorker, "vibe_txcribe", kTranscribeWorkerStackWords, recording_id_arg,
-        followup_task_config::kPriorityGemini, nullptr, followup_task_config::kAppCore);
+    constexpr uint32_t kTranscribeWorkerStackBytes = kTranscribeWorkerStackWords;
+    const unsigned internal_free = static_cast<unsigned>(
+        heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    const unsigned largest = static_cast<unsigned>(
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    ESP_LOGI(kTag,
+             "Creating vibe_txcribe stack %u bytes caps=SPIRAM|8BIT internal_free=%u largest=%u",
+             static_cast<unsigned>(kTranscribeWorkerStackBytes), internal_free, largest);
+    const BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
+        TranscribeWorker, "vibe_txcribe", kTranscribeWorkerStackBytes, recording_id_arg,
+        followup_task_config::kPriorityGemini, nullptr, followup_task_config::kAppCore,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (created != pdPASS) {
         delete recording_id_arg;
         s_transcribe_worker_active.store(false, std::memory_order_release);
-        ESP_LOGW(kTag, "Failed to start transcribe worker");
+        ESP_LOGW(kTag, "RequestTranscribe: task create failed internal_free=%u largest=%u",
+                 internal_free, largest);
+        epaper_ui::ToastState toast = {};
+        toast.visible = true;
+        toast.body_text = "Transcription unavailable: task_start_failed";
+        (void)overlay_runtime::ShowToastForDuration(toast, 2500);
     }
 }
 

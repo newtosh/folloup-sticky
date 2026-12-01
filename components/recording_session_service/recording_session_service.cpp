@@ -20,7 +20,8 @@ namespace recording_session_service {
 namespace {
 
 constexpr const char* kTag = "RecordingSession";
-constexpr const char* kIdleStatus = "Hold POWER to record";
+constexpr const char* kIdleStatus = "Hold ACTION to record";
+constexpr const char* kRecordFirstStatus = "Hold ACTION to record first";
 constexpr const char* kArmedStatus = "Keep holding to record";
 constexpr const char* kRecordingStatus = "Recording";
 constexpr const char* kStartCueStatus = "Starting recording";
@@ -411,7 +412,18 @@ const std::array<TagOption, 4>& TagOptions()
 
 bool BeginArchivedTranscription(const std::string& recording_id)
 {
-    if (Init() != ESP_OK || recording_id.empty()) {
+    if (Init() != ESP_OK) {
+        return false;
+    }
+    if (recording_id.empty()) {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_snapshot.phase = Phase::kFailed;
+        s_snapshot.request_in_flight = false;
+        s_snapshot.last_status_message = kRecordFirstStatus;
+        s_snapshot.last_error_code = "empty_audio";
+        s_snapshot.last_error_message = "No recorded audio available";
+        NotifyLocked();
+        ESP_LOGW(kTag, "Transcription unavailable: empty_audio");
         return false;
     }
 
@@ -427,10 +439,11 @@ bool BeginArchivedTranscription(const std::string& recording_id)
         std::lock_guard<std::mutex> lock(s_mutex);
         s_snapshot.phase = Phase::kFailed;
         s_snapshot.request_in_flight = false;
-        s_snapshot.last_status_message = "Couldn't load recording audio";
-        s_snapshot.last_error_code = "clip_load_failed";
-        s_snapshot.last_error_message = "Failed to read WAV from SD";
+        s_snapshot.last_status_message = kRecordFirstStatus;
+        s_snapshot.last_error_code = "empty_audio";
+        s_snapshot.last_error_message = "No recorded audio available";
         NotifyLocked();
+        ESP_LOGW(kTag, "Transcription unavailable: empty_audio");
         return false;
     }
 
@@ -813,6 +826,46 @@ void HandleRecordingEvent(const recording_service::Event& event)
     }
 }
 
+struct TranscriptSaveJob {
+    std::string recording_id;
+    std::string transcript;
+    std::string error_code;
+    std::string error_message;
+};
+
+void FinishTranscriptSave(void* raw)
+{
+    std::unique_ptr<TranscriptSaveJob> job(static_cast<TranscriptSaveJob*>(raw));
+    if (job == nullptr) {
+        return;
+    }
+    const recording_archive_service::SaveResult save_result =
+        recording_archive_service::SaveTranscript(job->recording_id, job->transcript);
+    ESP_LOGI(kTag,
+             "Transcript save result: success=%d transcript_saved=%d metadata_saved=%d error=%s",
+             save_result.success ? 1 : 0, save_result.transcript_saved ? 1 : 0,
+             save_result.metadata_saved ? 1 : 0,
+             save_result.error_code.empty() ? "<none>" : save_result.error_code.c_str());
+    std::lock_guard<std::mutex> lock(s_mutex);
+    s_snapshot.transcript_saved = save_result.transcript_saved;
+    s_snapshot.last_saved_transcript_path = save_result.transcript_path;
+    s_snapshot.last_transcript = job->transcript;
+    s_snapshot.phase = Phase::kComplete;
+    s_snapshot.request_in_flight = false;
+    s_snapshot.last_status_message = save_result.transcript_saved
+                                         ? "Transcript saved to SD"
+                                         : kSavedWithoutTranscriptStatus;
+    if (save_result.transcript_saved) {
+        s_snapshot.last_error_code = save_result.error_code;
+        s_snapshot.last_error_message = save_result.error_message;
+    } else {
+        s_snapshot.last_error_code = job->error_code;
+        s_snapshot.last_error_message = job->error_message;
+    }
+    s_pending_recording_id.clear();
+    NotifyLocked();
+}
+
 void HandleTranscriptionEvent(const transcription_service::Event& event)
 {
     if (Init() != ESP_OK) {
@@ -838,34 +891,25 @@ void HandleTranscriptionEvent(const transcription_service::Event& event)
                  "Attaching transcript to saved recording: id=%s chars=%u",
                  pending_recording_id.c_str(),
                  static_cast<unsigned>(transcript_text.size()));
-        const recording_archive_service::SaveResult save_result =
-            recording_archive_service::SaveTranscript(pending_recording_id, transcript_text);
-        ESP_LOGI(kTag,
-                 "Transcript save result: success=%d transcript_saved=%d metadata_saved=%d transcript=%s metadata=%s error=%s",
-                 save_result.success ? 1 : 0,
-                 save_result.transcript_saved ? 1 : 0,
-                 save_result.metadata_saved ? 1 : 0,
-                 save_result.transcript_path.empty() ? "<none>" : save_result.transcript_path.c_str(),
-                 save_result.metadata_path.empty() ? "<none>" : save_result.metadata_path.c_str(),
-                 save_result.error_code.empty() ? "<none>" : save_result.error_code.c_str());
-        std::lock_guard<std::mutex> lock(s_mutex);
-        s_snapshot.transcript_saved = save_result.transcript_saved;
-        s_snapshot.last_saved_transcript_path = save_result.transcript_path;
-        s_snapshot.last_transcript = transcript_text;
-        s_snapshot.phase = Phase::kComplete;
-        s_snapshot.request_in_flight = false;
-        s_snapshot.last_status_message = save_result.transcript_saved
-                                             ? "Transcript saved to SD"
-                                             : kSavedWithoutTranscriptStatus;
-        if (save_result.transcript_saved) {
-            s_snapshot.last_error_code = save_result.error_code;
-            s_snapshot.last_error_message = save_result.error_message;
-        } else {
-            s_snapshot.last_error_code = event.snapshot.last_error_code;
-            s_snapshot.last_error_message = event.snapshot.last_error_message;
+        // SaveTranscript's archive refresh commits NVS. Run that on the storage
+        // worker so this call, which arrives on the PSRAM transcription stack, does not.
+        auto* job = new TranscriptSaveJob{
+            .recording_id = std::move(pending_recording_id),
+            .transcript = std::move(transcript_text),
+            .error_code = event.snapshot.last_error_code,
+            .error_message = event.snapshot.last_error_message,
+        };
+        if (storage_service::Defer(&FinishTranscriptSave, job) != ESP_OK) {
+            delete job;
+            std::lock_guard<std::mutex> lock(s_mutex);
+            s_snapshot.phase = Phase::kFailed;
+            s_snapshot.request_in_flight = false;
+            s_snapshot.last_status_message = "Transcription unavailable: storage_busy";
+            s_snapshot.last_error_code = "storage_busy";
+            s_pending_recording_id.clear();
+            NotifyLocked();
+            ESP_LOGW(kTag, "Transcription unavailable: storage_busy");
         }
-        s_pending_recording_id.clear();
-        NotifyLocked();
         return;
     }
 

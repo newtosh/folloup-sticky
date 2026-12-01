@@ -5,9 +5,11 @@
 #include <new>
 #include <string>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "followup_task_config.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "gemini_service.h"
 
@@ -73,7 +75,7 @@ void WorkerTask(void* raw_context)
         s_last_error_message = "No recorded audio available";
         s_last_transcript.clear();
         NotifyLocked();
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
         return;
     }
 
@@ -108,7 +110,7 @@ void WorkerTask(void* raw_context)
         NotifyLocked();
     }
 
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 }  // namespace
@@ -145,9 +147,26 @@ Snapshot GetSnapshot()
     return BuildSnapshotLocked();
 }
 
+bool RefuseTranscription(const char* code, const char* detail)
+{
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_request_in_flight = false;
+        s_last_http_status = 0;
+        s_last_status_message = std::string("Transcription unavailable: ") + code;
+        s_last_error_code = code;
+        s_last_error_message = detail;
+        s_last_transcript.clear();
+        NotifyLocked();
+    }
+    ESP_LOGW(kTag, "Transcription unavailable: %s", code);
+    return false;
+}
+
 bool BeginTranscription(recording_service::RecordedClipPtr clip)
 {
     if (Init() != ESP_OK) {
+        ESP_LOGW(kTag, "Transcription unavailable: init_failed");
         return false;
     }
 
@@ -157,33 +176,27 @@ bool BeginTranscription(recording_service::RecordedClipPtr clip)
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         if (s_request_in_flight) {
-            s_last_status_message = "Transcription already running";
+            s_last_status_message = "Transcription unavailable: request_in_flight";
             s_last_error_code = "request_in_flight";
             s_last_error_message = "A transcription request is already running";
             NotifyLocked();
+            ESP_LOGW(kTag, "Transcription unavailable: request_in_flight");
             return false;
         }
-        if (!gemini_snapshot.runtime.ready || api_key.empty()) {
-            s_last_http_status = 0;
-            s_last_status_message = "Transcription unavailable";
-            s_last_error_code = gemini_snapshot.settings.configured ? "provider_not_ready"
-                                                                    : "not_configured";
-            s_last_error_message = gemini_snapshot.settings.configured
+    }
+    if (!gemini_snapshot.runtime.ready || api_key.empty()) {
+        return RefuseTranscription(gemini_snapshot.settings.configured ? "provider_not_ready"
+                                                                       : "not_configured",
+                                   gemini_snapshot.settings.configured
                                        ? "Gemini is not ready yet"
-                                       : "No Gemini API key configured";
-            s_last_transcript.clear();
-            NotifyLocked();
-            return false;
-        }
-        if (!clip || clip->empty()) {
-            s_last_http_status = 0;
-            s_last_status_message = "Transcription unavailable";
-            s_last_error_code = "empty_audio";
-            s_last_error_message = "No recorded audio available";
-            s_last_transcript.clear();
-            NotifyLocked();
-            return false;
-        }
+                                       : "No Gemini API key configured");
+    }
+    if (!clip || clip->empty()) {
+        return RefuseTranscription("empty_audio", "No recorded audio available");
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
 
         s_request_in_flight = true;
         s_last_http_status = 0;
@@ -196,29 +209,29 @@ bool BeginTranscription(recording_service::RecordedClipPtr clip)
 
     TaskContext* task_context = new (std::nothrow) TaskContext();
     if (task_context == nullptr) {
-        std::lock_guard<std::mutex> lock(s_mutex);
-        s_request_in_flight = false;
-        s_last_status_message = "Transcription unavailable";
-        s_last_error_code = "task_context_alloc_failed";
-        s_last_error_message = "Failed to allocate transcription task context";
-        NotifyLocked();
-        return false;
+        return RefuseTranscription("task_context_alloc_failed",
+                                   "Failed to allocate transcription task context");
     }
     task_context->clip = std::move(clip);
 
     TaskHandle_t task = nullptr;
-    const BaseType_t created = xTaskCreatePinnedToCore(
-        WorkerTask, "transcription", kWorkerTaskStackWords, task_context,
-        followup_task_config::kPriorityGemini, &task, followup_task_config::kSystemCore);
+    // HTTP and mbedTLS only. The transcript file is written on this stack (SD is
+    // fine); the archive NVS commit is deferred onto the storage worker.
+    constexpr uint32_t kWorkerTaskStackBytes = kWorkerTaskStackWords;
+    const unsigned internal_free = static_cast<unsigned>(
+        heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    const unsigned largest = static_cast<unsigned>(
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    ESP_LOGI(kTag,
+             "Creating transcription stack %u bytes caps=SPIRAM|8BIT internal_free=%u largest=%u",
+             static_cast<unsigned>(kWorkerTaskStackBytes), internal_free, largest);
+    const BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
+        WorkerTask, "transcription", kWorkerTaskStackBytes, task_context,
+        followup_task_config::kPriorityGemini, &task, followup_task_config::kSystemCore,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (created != pdPASS) {
         delete task_context;
-        std::lock_guard<std::mutex> lock(s_mutex);
-        s_request_in_flight = false;
-        s_last_status_message = "Transcription unavailable";
-        s_last_error_code = "task_start_failed";
-        s_last_error_message = "Failed to queue transcription task";
-        NotifyLocked();
-        return false;
+        return RefuseTranscription("task_start_failed", "Failed to queue transcription task");
     }
 
     ESP_LOGI(kTag, "Starting Gemini transcription: samples=%u",

@@ -46,6 +46,7 @@ enum class SettingsAction : uint8_t {
     kShowTutorial,
     kTurnOnAccessPoint,
     kClearGeminiKey,
+    kCycleGeminiModel,
     kShutDown,
 };
 

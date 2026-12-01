@@ -19,7 +19,7 @@ struct ButtonResult {
     bool handled = false;
     app_interaction::InputResult interaction_result = {};
     footer_runtime::FooterFocusItem footer_item = footer_runtime::FooterFocusItem::kNone;
-    // A back chevron was activated: go up one level (app_shell, same as FN double-click).
+    // A back chevron was activated: go up one level (app_shell, same as ACTION double-click).
     bool navigate_back = false;
 };
 

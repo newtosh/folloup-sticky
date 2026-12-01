@@ -39,6 +39,7 @@ public:
     int SelectedNetworkIndex() const;
     std::string SelectedNetworkSsid() const;
     bool SelectedNetworkIsCurrent() const;
+    bool SelectedNetworkIsSaved() const;
     bool CommitFocusedNetworkSelection();
     const page_navigation::NavigationModel& navigation_model() const { return navigation_model_; }
     const page_navigation::RovingFocus& focus() const { return focus_; }
@@ -47,6 +48,7 @@ private:
     struct NetworkEntry {
         std::string ssid = {};
         bool current_network = false;
+        bool saved_network = false;
         bool private_network = false;
         epaper_ui::NetworkSignalStrength signal_strength =
             epaper_ui::NetworkSignalStrength::kStrong;

@@ -740,11 +740,11 @@ bool ConsumeWakeOnlyPowerButtonEvent(const button_service::ButtonEventInfo& even
     // the wake tap's trailing SINGLE_CLICK leaks into the app.
     switch (event.event) {
         case button_service::ButtonEvent::kDoubleClick:
-            // The one event that is not swallowed: a deliberate double click is the
-            // lock-screen toggle, so waking and unlocking stays a single gesture.
+            // The press that woke the display must not also go back a page. Lock is the
+            // PMIC key, so this double-click has nothing else to do.
             s_wake_gesture_active.store(false, std::memory_order_relaxed);
-            ESP_LOGI(kTag, "Wake gesture resolved as DOUBLE_CLICK; forwarding to app");
-            return false;
+            ESP_LOGI(kTag, "Wake gesture consumed ACTION double-click; not navigating");
+            break;
         case button_service::ButtonEvent::kSingleClick:
             s_wake_gesture_active.store(false, std::memory_order_relaxed);
             break;

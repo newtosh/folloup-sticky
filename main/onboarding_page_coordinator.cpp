@@ -20,17 +20,16 @@ constexpr std::array<Slide, 6> kSlides = {{
     {"Welcome to Folloup",
      "Your pocket voice notebook. Capture thoughts out loud and let Folloup keep them organized.",
      EmbeddedImageId::kSlide1},
-    {"Capture in a tap",
-     "Press the mic to record a note, an idea, or a task. Everything is saved straight to the SD "
-     "card. Double-press to lock the screen.",
+    {"Capture a thought",
+     "Hold ACTION to record a note or a task. It saves to the SD card. Double-click ACTION to go "
+     "back.",
      EmbeddedImageId::kSlide2},
     {"Navigate with keys",
-     "Key 1 selects, key 2 navigates up, and key 3 navigates down. Hold key 3 to exit certain "
-     "components.",
+     "Press ACTION to select. Roll the wheel to move up and down.",
      EmbeddedImageId::kSlide3},
     {"Sleep & power",
-     "The device sleeps when inactive. Hold keys 1 and 2 to shut it down; press and hold key 1 to "
-     "turn it on.",
+     "The device sleeps when idle. Press PWR to lock. Hold PWR to shut down, and hold PWR to turn "
+     "it on.",
      EmbeddedImageId::kSlide4},
     {"Summaries with Gemini",
      "Connect Gemini and let Folloup transcribe your recordings and summarize your day for you.",

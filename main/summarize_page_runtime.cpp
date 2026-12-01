@@ -409,6 +409,9 @@ const char* GeminiProblemText(const gemini_service::Snapshot& gemini,
         return "No Gemini key: add one in Settings";
     }
     const int http = gemini.runtime.last_http_status;
+    if (code == "model_unavailable" && !gemini.runtime.last_status_message.empty()) {
+        return gemini.runtime.last_status_message.c_str();
+    }
     if (code == "invalid_api_key" ||
         (gemini.runtime.auth_checked && (http == 400 || http == 401 || http == 403))) {
         return "Gemini rejected the key";
@@ -432,7 +435,11 @@ std::string SummaryFailureText(const summary_service::RequestSnapshot& request)
 {
     const std::string& code = request.error_code;
     if (code == "no_summary_source") {
-        return "Nothing to summarize yet";
+        return "Hold ACTION to record first";
+    }
+    if (code == "model_unavailable") {
+        return request.error_message.empty() ? std::string("Gemini model unavailable")
+                                              : request.error_message;
     }
     if (code == "gemini_not_ready") {
         return "Gemini not connected";
