@@ -31,6 +31,7 @@
 #include "nvs.h"
 #include "recording_service.h"
 #include "sdkconfig.h"
+#include "storage_service.h"
 #include "wifi_service.h"
 
 namespace gemini_service {
@@ -337,6 +338,15 @@ bool SaveStoredModel(const std::string& resource)
         return false;
     }
     return true;
+}
+
+void CommitAdoptedModel(void* raw)
+{
+    std::unique_ptr<std::string> model(static_cast<std::string*>(raw));
+    if (model == nullptr) {
+        return;
+    }
+    (void)SaveStoredModel(*model);
 }
 
 // Writes the new model and commits it before the old string is used. Same key,
@@ -868,9 +878,15 @@ void CompleteAuthentication(uint32_t generation, const AuthResult& result)
                 }
             } else {
                 if (!result.adopted_model.empty()) {
-                    // Commit the picked model before the retired name is used again.
-                    (void)SaveStoredModel(result.adopted_model);
+                    // Use it now. The NVS commit cannot run on this PSRAM stack.
                     s_model_name = result.adopted_model;
+                    auto* adopted = new (std::nothrow) std::string(result.adopted_model);
+                    if (adopted == nullptr ||
+                        storage_service::Defer(&CommitAdoptedModel, adopted) != ESP_OK) {
+                        delete adopted;
+                        ESP_LOGW(kTag, "Gemini model fallback was not stored: %s",
+                                 result.adopted_model.c_str());
+                    }
                 }
                 s_auth_checked = true;
                 s_authenticated = true;
