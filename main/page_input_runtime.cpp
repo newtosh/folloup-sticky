@@ -1,5 +1,7 @@
 #include "page_input_runtime.h"
 
+#include <string_view>
+
 #include "epaper_ui/toast.h"
 
 #include "feedback_service.h"
@@ -288,6 +290,23 @@ ButtonResult ApplySettingsActivateResult(const settings_page_interactions::Activ
     callbacks.turn_on_access_point = []() {
         const wifi_service::UiState state = wifi_service::GetUiState();
         wifi_service::SetAccessPointEnabled(!state.access_point_mode);
+    };
+    callbacks.cycle_gemini_model = []() {
+        const gemini_service::Result cycled = gemini_service::CycleStoredModel();
+        epaper_ui::ToastState toast = {};
+        toast.visible = true;
+        if (cycled.success) {
+            std::string name = gemini_service::GetSnapshot().settings.model_name;
+            constexpr std::string_view prefix = "models/";
+            if (name.compare(0, prefix.size(), prefix) == 0) {
+                name.erase(0, prefix.size());
+            }
+            toast.body_text = "Gemini model: " + name;
+        } else {
+            toast.body_text = "Couldn't save the model";
+        }
+        (void)overlay_runtime::ShowToastForDuration(toast, 2000);
+        ApplySettingsPageStateUpdate(display_service::RefreshMode::kPartial);
     };
     callbacks.clear_gemini_key = []() {
         const gemini_service::SettingsSnapshot gemini = gemini_service::GetSnapshot().settings;

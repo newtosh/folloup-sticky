@@ -10,10 +10,40 @@
 
 #include <esp_check.h>
 #include <esp_log.h>
+#include <esp_timer.h>
 
 namespace {
 
 constexpr const char* kTag = "Qmi8658";
+
+// A single ESP_ERR_TIMEOUT during a long TLS handshake is the sensor bus
+// losing one 100 ms slot. The next 200 ms poll reads again. Don't log each one.
+esp_err_t LogImuAxisRead(esp_err_t err)
+{
+    if (err == ESP_OK) {
+        return ESP_OK;
+    }
+    if (err != ESP_ERR_TIMEOUT) {
+        ESP_LOGW(kTag, "failed to read IMU axes: %s", esp_err_to_name(err));
+        return err;
+    }
+    static int64_t last_us = 0;
+    static uint32_t suppressed = 0;
+    const int64_t now_us = esp_timer_get_time();
+    constexpr int64_t kLogIntervalUs = 30LL * 1000 * 1000;
+    if (last_us != 0 && now_us - last_us < kLogIntervalUs) {
+        ++suppressed;
+        return err;
+    }
+    if (suppressed > 0) {
+        ESP_LOGW(kTag, "IMU read timed out (suppressed %u)", static_cast<unsigned>(suppressed));
+        suppressed = 0;
+    } else {
+        ESP_LOGW(kTag, "IMU read timed out");
+    }
+    last_us = now_us;
+    return err;
+}
 constexpr UBaseType_t kInterruptTaskPriority = 2;
 constexpr BaseType_t kInterruptTaskCore = 0;
 
@@ -1331,7 +1361,10 @@ esp_err_t Qmi8658::ReadRawAxes(uint8_t start_reg, int16_t xyz[3]) {
         return ESP_ERR_INVALID_ARG;
     }
     uint8_t buffer[6] = {};
-    ESP_RETURN_ON_ERROR(ReadRegs(start_reg, buffer, sizeof(buffer)), kTag, "failed to read IMU axes");
+    const esp_err_t err = ReadRegs(start_reg, buffer, sizeof(buffer));
+    if (err != ESP_OK) {
+        return LogImuAxisRead(err);
+    }
     for (size_t i = 0; i < 3; ++i) {
         xyz[i] = static_cast<int16_t>((buffer[(i * 2) + 1] << 8) | buffer[i * 2]);
     }

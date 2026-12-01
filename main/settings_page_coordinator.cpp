@@ -26,6 +26,7 @@ enum class Value : uint8_t {
     kIpAddress,
     kGeminiSummary,
     kGeminiDetail,
+    kGeminiModel,
     kClock,
     kTimezoneCity,
     kTimeSource,
@@ -90,6 +91,7 @@ constexpr EntryDef kConnectEntries[] = {
 constexpr EntryDef kGeminiEntries[] = {
     {kHeader, "API key"},
     {kRow, "Status", SettingsAction::kNone, Value::kGeminiDetail},
+    {kRow, "Model", SettingsAction::kCycleGeminiModel, Value::kGeminiModel},
     {kNote, "Change it from the setup portal:"},
     {kNote, "turn on the access point, join it with"},
     {kNote, "your phone, open 192.168.71.1."},
@@ -340,6 +342,15 @@ void FormatValue(const EntryDef& entry, const SettingsInputs& in, char* out)
                 Copy(out, "Not set");
             }
             return;
+        case Value::kGeminiModel: {
+            std::string_view name = in.gemini.model_name;
+            constexpr std::string_view prefix = "models/";
+            if (name.size() >= prefix.size() && name.compare(0, prefix.size(), prefix) == 0) {
+                name.remove_prefix(prefix.size());
+            }
+            Copy(out, name.empty() ? std::string_view("gemini-3.5-flash-lite") : name);
+            return;
+        }
         case Value::kClock:
             Copy(out, in.clock_text.empty() ? std::string_view("--:--") : std::string_view(in.clock_text));
             return;

@@ -25,6 +25,7 @@ enum class ActivateIntent : uint8_t {
     kShowOnboarding,
     kTurnOnAccessPoint,
     kClearGeminiKey,
+    kCycleGeminiModel,
     kShutDown,
     kRefresh,  // the page changed in place (e.g. "Clear key" armed): redraw it
 };
@@ -53,6 +54,7 @@ struct ActivateCallbacks {
     std::function<void()> show_onboarding;
     std::function<void()> turn_on_access_point;
     std::function<void()> clear_gemini_key;
+    std::function<void()> cycle_gemini_model;
     std::function<void()> shut_down;
     std::function<void()> refresh;
 };

@@ -131,6 +131,13 @@
               autocomplete="off"
               inputmode="text"
             ></ui-input>
+            <ui-input
+              id="geminiModelInput"
+              label="Model"
+              placeholder="gemini-3.5-flash-lite"
+              autocomplete="off"
+              inputmode="text"
+            ></ui-input>
 
             <ui-button
               slot="footer"
@@ -138,6 +145,13 @@
               variant="secondary"
             >
               Clear
+            </ui-button>
+            <ui-button
+              slot="footer"
+              id="geminiModelSaveBtn"
+              variant="secondary"
+            >
+              Save model
             </ui-button>
             <ui-button
               slot="footer"
@@ -203,6 +217,50 @@
       id="statusToast"
       aria-label="Status notification"
     ></ui-toast>
+
+    <script>
+      const geminiModelInput = document.getElementById('geminiModelInput');
+      const geminiModelSaveBtn = document.getElementById('geminiModelSaveBtn');
+      function geminiModelShort(name) {
+        return typeof name === 'string' && name.indexOf('models/') === 0
+          ? name.slice(7)
+          : name || '';
+      }
+      async function loadGeminiModel() {
+        try {
+          const response = await fetch('/api/settings/gemini');
+          const data = await response.json();
+          geminiModelInput.value = geminiModelShort(
+            data.settings && data.settings.model_name
+          );
+        } catch (error) {
+          console.error('Gemini model load failed:', error);
+        }
+      }
+      geminiModelSaveBtn.addEventListener('click', async () => {
+        const model = (geminiModelInput.value || '').trim();
+        if (!model) {
+          return;
+        }
+        geminiModelSaveBtn.disabled = true;
+        try {
+          const response = await fetch('/api/settings/gemini', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model_name: model }),
+          });
+          const data = await response.json();
+          if (data.settings && data.settings.model_name) {
+            geminiModelInput.value = geminiModelShort(data.settings.model_name);
+          }
+        } catch (error) {
+          console.error('Gemini model save failed:', error);
+        } finally {
+          geminiModelSaveBtn.disabled = false;
+        }
+      });
+      loadGeminiModel();
+    </script>
 
   </body>
 </html>

@@ -803,9 +803,15 @@ GenerationResult GenerateSummary(SummaryKind kind)
 
     const gemini_service::Snapshot gemini_snapshot = gemini_service::GetSnapshot();
     if (!gemini_snapshot.runtime.ready) {
-        result.error_code = "gemini_not_ready";
-        result.error_message = "Gemini is not connected";
-        ESP_LOGW(kTag, "Summary aborted: Gemini not connected");
+        if (gemini_snapshot.runtime.last_error_code == "model_unavailable") {
+            result.error_code = "model_unavailable";
+            result.error_message = gemini_snapshot.runtime.last_status_message;
+            ESP_LOGW(kTag, "Summary aborted: %s", result.error_message.c_str());
+        } else {
+            result.error_code = "gemini_not_ready";
+            result.error_message = "Gemini is not connected";
+            ESP_LOGW(kTag, "Summary aborted: Gemini not connected");
+        }
         return result;
     }
     if (gemini_service::GetEffectiveApiKey().empty() ||

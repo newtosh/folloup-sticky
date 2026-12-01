@@ -80,14 +80,18 @@ esp_err_t ReadSample(ImuSample* out_sample)
     float accel_mg[3] = {};
     esp_err_t err = s_imu->ReadAcceleration(accel_mg);
     if (err != ESP_OK) {
-        ESP_LOGW(kTag, "Accelerometer read failed: %s", esp_err_to_name(err));
+        if (err != ESP_ERR_TIMEOUT) {
+            ESP_LOGW(kTag, "Accelerometer read failed: %s", esp_err_to_name(err));
+        }
         return err;
     }
 
     float gyro_dps[3] = {};
     err = s_imu->ReadGyroscope(gyro_dps);
     if (err != ESP_OK) {
-        ESP_LOGW(kTag, "Gyroscope read failed: %s", esp_err_to_name(err));
+        if (err != ESP_ERR_TIMEOUT) {
+            ESP_LOGW(kTag, "Gyroscope read failed: %s", esp_err_to_name(err));
+        }
         return err;
     }
 

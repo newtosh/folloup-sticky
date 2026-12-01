@@ -67,6 +67,8 @@ ActivateResult HandlePrimaryActivate(const SettingsPageCoordinator& coordinator)
             return Handled(ActivateIntent::kTurnOnAccessPoint);
         case SettingsAction::kClearGeminiKey:
             return Handled(ActivateIntent::kClearGeminiKey);
+        case SettingsAction::kCycleGeminiModel:
+            return Handled(ActivateIntent::kCycleGeminiModel);
         case SettingsAction::kShutDown:
             return Handled(ActivateIntent::kShutDown);
         default:
@@ -124,6 +126,9 @@ void ApplyPrimaryActivateResult(const ActivateResult& result,
             return;
         case ActivateIntent::kClearGeminiKey:
             Run(callbacks.clear_gemini_key);
+            return;
+        case ActivateIntent::kCycleGeminiModel:
+            Run(callbacks.cycle_gemini_model);
             return;
         case ActivateIntent::kShutDown:
             Run(callbacks.shut_down);
