@@ -1938,6 +1938,9 @@ void HandleTodoistEvent(const todoist_service::Event& event, void*)
     if (event.inbox_changed && ScreenActiveForRefresh(display_service::ScreenId::kTodos)) {
         (void)todos_page_runtime::SyncFromArchive(true);
     }
+    if (event.inbox_changed && ScreenActiveForRefresh(display_service::ScreenId::kHome)) {
+        (void)dashboard_page_runtime::SyncFromService(true);
+    }
     if (ScreenActiveForRefresh(display_service::ScreenId::kSettings)) {
         (void)SyncSettingsPageState(true);
     }

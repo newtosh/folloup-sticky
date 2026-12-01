@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <ctime>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -643,6 +644,20 @@ esp_err_t ScanDirectoryInto(const std::string& directory, Snapshot* snapshot)
         }
 
         snapshot->recording_count++;
+        char today[11] = {};
+        const time_t now = time(nullptr);
+        struct tm local = {};
+        localtime_r(&now, &local);
+        if (local.tm_year + 1900 >= 2024) {
+            std::strftime(today, sizeof(today), "%Y-%m-%d", &local);
+        }
+        const bool created_today = today[0] != '\0' && metadata.time_valid &&
+                                   metadata.created_local_date == today;
+        if (created_today && IsTodoRecordingTag(metadata.tag)) {
+            snapshot->tasks_created_today++;
+        } else if (created_today) {
+            snapshot->notes_created_today++;
+        }
         if (metadata.follow_up) {
             snapshot->follow_up_recording_count++;
         }
@@ -1004,7 +1019,9 @@ bool SnapshotCountsEqual(const Snapshot& lhs, const Snapshot& rhs)
            lhs.todo_recording_count == rhs.todo_recording_count &&
            lhs.follow_up_recording_count == rhs.follow_up_recording_count &&
            lhs.completed_todo_count == rhs.completed_todo_count &&
-           lhs.incomplete_todo_count == rhs.incomplete_todo_count;
+           lhs.incomplete_todo_count == rhs.incomplete_todo_count &&
+           lhs.notes_created_today == rhs.notes_created_today &&
+           lhs.tasks_created_today == rhs.tasks_created_today;
 }
 
 bool LoadSnapshotFromNvs(Snapshot* out)

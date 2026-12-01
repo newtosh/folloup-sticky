@@ -7,6 +7,7 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "sdkconfig.h"
+#include "todoist_service.h"
 
 namespace {
 
@@ -14,6 +15,37 @@ using page_navigation::NavigationItemRole;
 using page_navigation::NavigationItemSection;
 
 constexpr const char* kTag = "DashboardPage";
+
+std::string TodayKey()
+{
+    const time_t now = time(nullptr);
+    struct tm local = {};
+    localtime_r(&now, &local);
+    if (local.tm_year + 1900 < 2024) {
+        return {};
+    }
+    char date[11] = {};
+    std::strftime(date, sizeof(date), "%Y-%m-%d", &local);
+    return date;
+}
+
+std::string TodayActivityLine(const recording_archive_service::Snapshot& archive)
+{
+    const int notes = archive.notes_created_today;
+    const int tasks = archive.tasks_created_today;
+    const todoist_service::DueCounts due = todoist_service::CountDue(TodayKey().c_str());
+    const bool todoist = due.have_cache;
+    if (notes == 0 && tasks == 0 && (!todoist || (due.due_today == 0 && due.overdue == 0))) {
+        return "Nothing yet today";
+    }
+    std::string line = "Today: " + std::to_string(notes) + " notes, " + std::to_string(tasks) +
+                       " tasks recorded";
+    if (todoist) {
+        line += " · " + std::to_string(due.due_today) + " due, " + std::to_string(due.overdue) +
+                " overdue";
+    }
+    return line;
+}
 constexpr int64_t kMinValidEpoch = 1704067200;  // 2024-01-01 UTC
 
 // Entropy for the per-boot welcome-message offset.
@@ -134,9 +166,7 @@ epaper_ui::DashboardPageState DashboardPageCoordinator::BuildState() const
     state.navigation_focus_index = focus_.index();
 
     FillCurrentDate(&state.welcome_message.current_date);
-    // Random per-boot phase, advanced one step per configured interval so it rotates over time.
-    state.welcome_message.title_text =
-        epaper_ui::WelcomeMessageTitle(welcome_seed_ + WelcomePeriodsSinceEpoch());
+    state.welcome_message.title_text = TodayActivityLine(archive_);
 
     // Empty archive: invite the first capture. Otherwise show the task tracker.
     if (archive_.recording_count == 0) {

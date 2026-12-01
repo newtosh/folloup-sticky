@@ -77,6 +77,8 @@ struct Snapshot {
     int follow_up_recording_count = 0;
     int completed_todo_count = 0;
     int incomplete_todo_count = 0;
+    int notes_created_today = 0;
+    int tasks_created_today = 0;
 };
 
 struct Event {
