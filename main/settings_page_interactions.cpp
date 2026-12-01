@@ -34,7 +34,7 @@ ActivateResult HandlePrimaryActivate(const SettingsPageCoordinator& coordinator)
     if (coordinator.IsRoleFocused(NavigationItemRole::kFooterSettings)) {
         return Handled(ActivateIntent::kShowSettingsRoot);
     }
-    // The back chevron goes up exactly one level, the same as FN double-click.
+    // The back chevron goes up exactly one level, the same as ACTION double-click.
     if (coordinator.IsRoleFocused(NavigationItemRole::kSettingsBack)) {
         return Handled(ActivateIntent::kNavigateBack);
     }

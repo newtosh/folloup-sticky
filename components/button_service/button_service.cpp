@@ -11,9 +11,14 @@ namespace button_service {
 namespace {
 
 constexpr const char* kTag = "ButtonService";
-// Tap ceiling: a press shorter than this is a click, and two inside the window are a
-// double-click. Shared by every key.
+// Time after a release before iot_button emits SINGLE_CLICK, and the gap allowed
+// before a second press counts as a double-click. The second press must also be
+// shorter than this. Other keys stay at 180 ms.
 constexpr uint16_t kShortPressMs = 180;
+// ACTION only. 300 ms is wide enough for a thumb double-click and still under the
+// 500 ms hold that starts a recording. A single click therefore lands 300 ms after
+// release, 120 ms later than the other keys.
+constexpr uint16_t kActionShortPressMs = 300;
 // Per-key hold thresholds, matching the reference firmware's NavigationSwitch:
 //   - ACTION: 500ms, the hold-to-record latency. Well clear of the tap ceiling so a
 //     normal click can never start a recording by accident.
@@ -28,14 +33,19 @@ struct ButtonContext {
     ButtonId id = ButtonId::kAction;
     gpio_num_t gpio = GPIO_NUM_NC;
     uint16_t long_press_ms = 0;
+    uint16_t short_press_ms = kShortPressMs;
     button_handle_t handle = nullptr;
 };
 
 ButtonContext s_buttons[] = {
-    {"ACTION", ButtonId::kAction, WAVESHARE_BUTTON_ACTION_PIN, kActionLongPressMs, nullptr},
-    {"UP", ButtonId::kUp, WAVESHARE_BUTTON_UP_PIN, kNavigationLongPressMs, nullptr},
-    {"FN", ButtonId::kFunction, WAVESHARE_BUTTON_FUNCTION_PIN, kFunctionLongPressMs, nullptr},
-    {"DOWN", ButtonId::kDown, WAVESHARE_BUTTON_DOWN_PIN, kNavigationLongPressMs, nullptr},
+    {"ACTION", ButtonId::kAction, WAVESHARE_BUTTON_ACTION_PIN, kActionLongPressMs,
+     kActionShortPressMs, nullptr},
+    {"UP", ButtonId::kUp, WAVESHARE_BUTTON_UP_PIN, kNavigationLongPressMs, kShortPressMs,
+     nullptr},
+    {"FN", ButtonId::kFunction, WAVESHARE_BUTTON_FUNCTION_PIN, kFunctionLongPressMs,
+     kShortPressMs, nullptr},
+    {"DOWN", ButtonId::kDown, WAVESHARE_BUTTON_DOWN_PIN, kNavigationLongPressMs, kShortPressMs,
+     nullptr},
 };
 
 bool s_initialized = false;
@@ -145,7 +155,7 @@ esp_err_t CreateButton(ButtonContext* context)
 
     button_config_t button_config = {};
     button_config.long_press_time = context->long_press_ms;
-    button_config.short_press_time = kShortPressMs;
+    button_config.short_press_time = context->short_press_ms;
 
     button_gpio_config_t gpio_config = {};
     gpio_config.gpio_num = context->gpio;
@@ -162,7 +172,9 @@ esp_err_t CreateButton(ButtonContext* context)
         return err == ESP_OK ? ESP_FAIL : err;
     }
 
-    ESP_LOGI(kTag, "Created %s button on GPIO%d", context->label, context->gpio);
+    ESP_LOGI(kTag, "Created %s button on GPIO%d short_press_ms=%u long_press_ms=%u",
+             context->label, context->gpio, static_cast<unsigned>(context->short_press_ms),
+             static_cast<unsigned>(context->long_press_ms));
 
     esp_err_t first_error = ESP_OK;
     const button_event_t events[] = {

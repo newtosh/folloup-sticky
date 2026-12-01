@@ -1306,7 +1306,8 @@ void HandleWifiEvent(const wifi_service::Event& event, void*)
     (void)SyncWifiPageState(true);
 }
 
-// Up one page level from `screen`; shared by FN double-click and the on-screen back chevrons.
+// Up one page level from `screen`; shared by ACTION double-click, FN double-click, and the
+// on-screen back chevrons.
 // Settings sub-page -> Settings root; Wi-Fi network -> Settings > Wi-Fi & AP; Time setting ->
 // Settings > Time & sleep; Details -> the list it came from; tutorial opened from Settings ->
 // Settings > About & help; everything else (Settings root included) -> Home.
@@ -1348,7 +1349,7 @@ void ShowParentScreen(display_service::ScreenId screen, const char* source)
     }
 }
 
-// FN double-click = "back one level". Skipped while recording/saving, during playback, with
+// Double-click = "back one level". Skipped while recording/saving, during playback, with
 // a dialog open (select list, keyboard, confirm/storage card; those consume input before
 // this runs, checked again here), or on the lock screen (backing out would bypass the lock).
 // Returns the skip reason, or nullptr when the gesture may run.
@@ -1375,26 +1376,35 @@ const char* FunctionDoubleClickBackSkipReason(bool allow_sticky_overlay)
     return nullptr;
 }
 
-bool IsFunctionDoubleClick(const button_service::ButtonEventInfo& event)
+bool IsBackDoubleClick(const button_service::ButtonEventInfo& event)
 {
-    return event.button == button_service::ButtonId::kFunction &&
-           event.event == button_service::ButtonEvent::kDoubleClick;
+    return event.event == button_service::ButtonEvent::kDoubleClick &&
+           (event.button == button_service::ButtonId::kAction ||
+            event.button == button_service::ButtonId::kFunction);
+}
+
+const char* BackGestureLabel(button_service::ButtonId button)
+{
+    return button == button_service::ButtonId::kAction ? "ACTION double-click back"
+                                                       : "FN double-click back";
 }
 
 // The sticky-note viewer is a full-page overlay, not a dialog, so it takes part in "back":
 // first leave transcript scroll, then close it. Runs ahead of overlay input dispatch (which
 // would otherwise swallow the event). Returns true when consumed.
-bool HandleFunctionDoubleClickStickyBack()
+bool HandleDoubleClickStickyBack(const button_service::ButtonEventInfo& event)
 {
-    if (!overlay_runtime::IsStickyNoteVisible()) {
+    if (!IsBackDoubleClick(event) || !overlay_runtime::IsStickyNoteVisible()) {
         return false;
     }
+    const char* label = BackGestureLabel(event.button);
     const char* skip = FunctionDoubleClickBackSkipReason(true);
     if (skip != nullptr) {
-        ESP_LOGI(kTag, "FN double-click back skipped: %s", skip);
+        ESP_LOGI(kTag, "%s skipped: %s", label, skip);
         return false;
     }
     if (overlay_runtime::StickyNoteBack()) {
+        ESP_LOGI(kTag, "%s: left sticky note", label);
         PlayFeedback(feedback_service::FeedbackEvent::kButtonDoubleClick);
         return true;
     }
@@ -1404,27 +1414,31 @@ bool HandleFunctionDoubleClickStickyBack()
 // Levels, innermost first: entered row/card/scroll/network list -> page top level ->
 // parent page (ShowParentScreen) -> ... -> Home. On Home it does nothing. Repeated
 // double-clicks therefore always reach Home.
-bool HandleFunctionDoubleClickBack()
+bool HandleDoubleClickBack(const button_service::ButtonEventInfo& event)
 {
+    if (!IsBackDoubleClick(event)) {
+        return false;
+    }
+    const char* label = BackGestureLabel(event.button);
     const char* skip = FunctionDoubleClickBackSkipReason(false);
     if (skip != nullptr) {
-        ESP_LOGI(kTag, "FN double-click back skipped: %s", skip);
+        ESP_LOGI(kTag, "%s skipped: %s", label, skip);
         return false;
     }
     const display_service::ScreenId screen = display_service::GetCurrentScreen();
     if (screen == display_service::ScreenId::kHome) {
-        ESP_LOGI(kTag, "FN double-click back: already home");
+        ESP_LOGI(kTag, "%s: already home", label);
         return true;
     }
     if (page_input_runtime::ExitActiveControlForCurrentScreen()) {
-        ESP_LOGI(kTag, "FN double-click back: left entered control on screen=%d",
+        ESP_LOGI(kTag, "%s: left entered control on screen=%d", label,
                  static_cast<int>(screen));
         PlayFeedback(feedback_service::FeedbackEvent::kButtonDoubleClick);
         return true;
     }
 
     PlayFeedback(feedback_service::FeedbackEvent::kButtonDoubleClick);
-    ShowParentScreen(screen, "FN double-click back");
+    ShowParentScreen(screen, label);
     return true;
 }
 
@@ -1434,7 +1448,7 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
              ButtonIdName(event.button), ButtonEventName(event.event),
              static_cast<unsigned long>(event.pressed_ms));
 
-    if (IsFunctionDoubleClick(event) && HandleFunctionDoubleClickStickyBack()) {
+    if (HandleDoubleClickStickyBack(event)) {
         device_sleep_runtime::NotifyUserActivity();
         return;
     }
@@ -1507,11 +1521,11 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
         return;
     }
 
-    // Global: FN double-click goes back one level from any page, ahead of the page handlers.
-    if (IsFunctionDoubleClick(event)) {
-        if (HandleFunctionDoubleClickBack()) {
-            return;
-        }
+    // Global: ACTION double-click goes back one level from any page, ahead of the page
+    // handlers. FN double-click does the same when it lands. A double-click is not a
+    // SINGLE_CLICK, so it does not also activate the focused item.
+    if (HandleDoubleClickBack(event)) {
+        return;
     }
 
     // The ACTION press/hold gesture (arm on press-down, start on long-press,
@@ -1579,12 +1593,14 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
             // lock-screen refresh, making the keys feel live behind the lock.
             break;
         case button_service::ButtonEvent::kDoubleClick:
-            // FN double-click ("back one level") is handled globally above; it only lands
-            // here when skipped (recording, playback, dialog, lock screen). Lock/unlock lives
-            // on the PMIC power key (HandlePowerKeyInterrupt). DOWN is excluded because holding it is the
-            // app-wide "exit an entered UI" gesture and the per-screen page input owns
-            // its cue. Everything else just plays the double-click cue.
-            if (event.button != button_service::ButtonId::kDown) {
+            // ACTION and FN double-click ("back one level") are handled globally above.
+            // They only land here when skipped (recording, playback, dialog, lock screen).
+            // Lock/unlock lives on the PMIC power key. DOWN is excluded because holding it
+            // is the app-wide "exit an entered UI" gesture and the page input owns its cue.
+            // Everything else just plays the double-click cue.
+            if (event.button != button_service::ButtonId::kDown &&
+                event.button != button_service::ButtonId::kAction &&
+                event.button != button_service::ButtonId::kFunction) {
                 PlayFeedback(feedback_service::FeedbackEvent::kButtonDoubleClick);
             }
             break;

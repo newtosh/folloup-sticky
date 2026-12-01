@@ -1787,7 +1787,7 @@ ButtonResult HandleButtonEventForCurrentScreen(const button_service::ButtonEvent
         result.footer_item = footer_runtime::FooterFocusItem::kTodos;
     }
     // Back chevrons on Settings' child pages (Wi-Fi network, Time setting): up one level, the
-    // same as FN double-click. app_shell owns the parent mapping.
+    // same as ACTION double-click. app_shell owns the parent mapping.
     if (!result.handled && button_service::IsPrimaryButton(event.button) &&
         event.event == button_service::ButtonEvent::kSingleClick &&
         ((screen == display_service::ScreenId::kWifi && wifi_page_runtime::IsBackFocused()) ||
