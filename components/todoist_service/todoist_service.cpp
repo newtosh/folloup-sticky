@@ -66,6 +66,8 @@ std::vector<InboxItem> s_inbox;
 std::vector<PendingItem> s_pending;
 std::atomic<uint8_t> s_jobs{0};
 std::atomic<bool> s_worker{false};
+std::atomic<bool> s_disk_loaded{false};
+std::atomic<bool> s_load_started{false};
 EventHandler s_handler = nullptr;
 void* s_handler_context = nullptr;
 
@@ -498,18 +500,6 @@ void ParsePending(const std::string& body, std::vector<PendingItem>* out)
     }
 }
 
-void LoadDiskLocked()
-{
-    ParsePending(LoadNamed("pending.json"), &s_pending);
-    std::string inbox = LoadNamed("inbox.json");
-    if (!inbox.empty()) {
-        ParseInboxTasks(inbox, &s_inbox);
-        s_last_sync_unix = std::atoll(FindKey(inbox.c_str(), "synced") != nullptr
-                                          ? FindKey(inbox.c_str(), "synced")
-                                          : "0");
-    }
-}
-
 bool PendingHasRecording(const std::string& recording_id)
 {
     for (const PendingItem& item : s_pending) {
@@ -530,9 +520,17 @@ bool PendingHasClose(const std::string& todoist_id)
     return false;
 }
 
-void PersistPendingLocked()
+void PersistPending()
 {
-    (void)SaveNamed("pending.json", SerializePending(s_pending));
+    std::string json;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (!s_disk_loaded.load()) {
+            return;
+        }
+        json = SerializePending(s_pending);
+    }
+    (void)SaveNamed("pending.json", json);
 }
 
 void KickWorker();
@@ -616,8 +614,8 @@ void DrainQueue(const std::string& base, const std::string& key)
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         s_pending = std::move(keep);
-        PersistPendingLocked();
     }
+    PersistPending();
 }
 
 void RefreshInbox(const std::string& base, const std::string& key, bool from_test, Event* event)
@@ -739,31 +737,93 @@ void RequestJobs(uint8_t jobs)
     KickWorker();
 }
 
+void LoadDiskTask(void*)
+{
+    ESP_LOGI(kTag, "Todoist disk load start");
+    const std::string pending_body = LoadNamed("pending.json");
+    const std::string inbox_body = LoadNamed("inbox.json");
+    std::vector<PendingItem> disk_pending;
+    std::vector<InboxItem> disk_inbox;
+    ParsePending(pending_body, &disk_pending);
+    if (!inbox_body.empty()) {
+        ParseInboxTasks(inbox_body, &disk_inbox);
+    }
+    int64_t synced = 0;
+    const char* synced_field = FindKey(inbox_body.c_str(), "synced");
+    if (synced_field != nullptr) {
+        synced = std::atoll(synced_field);
+    }
+    bool kick = false;
+    bool persist = false;
+    unsigned pending_n = 0;
+    unsigned inbox_n = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        persist = !s_pending.empty();
+        for (PendingItem& item : disk_pending) {
+            const bool exists = item.close ? PendingHasClose(item.todoist_id)
+                                           : PendingHasRecording(item.recording_id);
+            if (!exists && s_pending.size() < kMaxPending) {
+                s_pending.push_back(std::move(item));
+            }
+        }
+        if (s_inbox.empty() && !disk_inbox.empty()) {
+            s_inbox = std::move(disk_inbox);
+            s_last_sync_unix = synced;
+        }
+        s_disk_loaded.store(true);
+        pending_n = static_cast<unsigned>(s_pending.size());
+        inbox_n = static_cast<unsigned>(s_inbox.size());
+        kick = !s_pending.empty() && s_network_up;
+    }
+    if (persist) {
+        PersistPending();
+    }
+    ESP_LOGI(kTag, "Todoist disk load end pending=%u inbox=%u", pending_n, inbox_n);
+    if (kick) {
+        RequestJobs(kJobDrain);
+    }
+    vTaskDeleteWithCaps(nullptr);
+}
+
 }  // namespace
+
+void LoadDiskAsync()
+{
+    bool expected = false;
+    if (!s_load_started.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    ESP_LOGI(kTag, "Todoist disk load scheduled");
+    if (xTaskCreatePinnedToCoreWithCaps(LoadDiskTask, "todoist_load", kWorkerStackBytes, nullptr,
+                                        2, nullptr, 0,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        s_load_started.store(false);
+        ESP_LOGW(kTag, "Todoist disk load task create failed");
+    }
+}
 
 void Init()
 {
-    {
-        std::lock_guard<std::mutex> lock(s_mutex);
-        if (s_initialized) {
-            return;
-        }
-        nvs_handle_t handle = 0;
-        if (nvs_open(kNvsNamespace, NVS_READONLY, &handle) == ESP_OK) {
-            s_url = Trim(ReadNvsString(handle, kNvsUrl));
-            s_key = ReadNvsString(handle, kNvsKey);
-            uint8_t enabled = 0;
-            if (nvs_get_u8(handle, kNvsEnabled, &enabled) == ESP_OK) {
-                s_enabled_flag = enabled != 0;
-            }
-            nvs_close(handle);
-        }
-        LoadDiskLocked();
-        s_initialized = true;
-        ESP_LOGI(kTag, "Todoist init enabled=%d url=%d key=%d pending=%u inbox=%u",
-                 EnabledLocked() ? 1 : 0, s_url.empty() ? 0 : 1, s_key.empty() ? 0 : 1,
-                 static_cast<unsigned>(s_pending.size()), static_cast<unsigned>(s_inbox.size()));
+    ESP_LOGI(kTag, "Todoist init start");
+    std::lock_guard<std::mutex> lock(s_mutex);
+    if (s_initialized) {
+        ESP_LOGI(kTag, "Todoist init end already");
+        return;
     }
+    nvs_handle_t handle = 0;
+    if (nvs_open(kNvsNamespace, NVS_READONLY, &handle) == ESP_OK) {
+        s_url = Trim(ReadNvsString(handle, kNvsUrl));
+        s_key = ReadNvsString(handle, kNvsKey);
+        uint8_t enabled = 0;
+        if (nvs_get_u8(handle, kNvsEnabled, &enabled) == ESP_OK) {
+            s_enabled_flag = enabled != 0;
+        }
+        nvs_close(handle);
+    }
+    s_initialized = true;
+    ESP_LOGI(kTag, "Todoist init end enabled=%d url=%d key=%d disk=deferred",
+             EnabledLocked() ? 1 : 0, s_url.empty() ? 0 : 1, s_key.empty() ? 0 : 1);
 }
 
 void SetEventHandler(EventHandler handler, void* context)
@@ -964,9 +1024,11 @@ void OnTranscriptSaved(const std::string& recording_id, const std::string& trans
             item.request_id = request_id;
             item.text = transcript.size() > kMaxText ? transcript.substr(0, kMaxText) : transcript;
             s_pending.push_back(std::move(item));
-            PersistPendingLocked();
             queued = true;
         }
+    }
+    if (queued) {
+        PersistPending();
     }
     char preview[40] = {};
     TruncateText(transcript, preview, sizeof(preview));
@@ -992,9 +1054,11 @@ void EnqueueClose(const std::string& todoist_id)
             item.close = true;
             item.todoist_id = todoist_id;
             s_pending.push_back(std::move(item));
-            PersistPendingLocked();
             queued = true;
         }
+    }
+    if (queued) {
+        PersistPending();
     }
     ESP_LOGI(kTag, "Todoist close queued=%d id=%.8s", queued ? 1 : 0, todoist_id.c_str());
     if (queued) {

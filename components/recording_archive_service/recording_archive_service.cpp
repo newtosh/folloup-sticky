@@ -1103,7 +1103,11 @@ bool ScanAndApply(bool force_notify)
 
 void RefreshWorkerTask(void*)
 {
+    ESP_LOGI(kTag, "Today counter start");
     (void)ScanAndApply(false);
+    const Snapshot snapshot = GetSnapshot();
+    ESP_LOGI(kTag, "Today counter end notes_today=%d tasks_today=%d",
+             snapshot.notes_created_today, snapshot.tasks_created_today);
     s_refresh_in_flight.store(false, std::memory_order_release);
     vTaskDelete(nullptr);
 }

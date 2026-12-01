@@ -54,6 +54,9 @@ struct DueCounts {
 using EventHandler = void (*)(const Event& event, void* context);
 
 void Init();
+// Reads the SD queue and inbox cache on a one-shot PSRAM task. Call after the
+// first screen is up. Boot does not wait for it.
+void LoadDiskAsync();
 void SetEventHandler(EventHandler handler, void* context);
 void SetNetworkUp(bool connected);
 Settings GetSettings();

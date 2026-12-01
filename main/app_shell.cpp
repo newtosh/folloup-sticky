@@ -2201,6 +2201,9 @@ void Run()
                  esp_err_to_name(initial_err));
     }
     s_startup_complete.store(true, std::memory_order_relaxed);
+    // After the first screen is requested. This must not run during init: a
+    // storage notify from that read re-enters settings, which takes the Todoist lock.
+    todoist_service::LoadDiskAsync();
     // Wi-Fi is up but not associated yet, so the large internal hole still
     // exists. Take the TLS record buffer before a BA session splits it.
     gemini_service::ReserveTlsRecordBuffer();
