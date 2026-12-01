@@ -466,7 +466,16 @@ void CaptureTask(void*)
         }
 
         if (reached_max) {
+            uint32_t duration_ms = 0;
+            {
+                std::lock_guard<std::mutex> lock(s_mutex);
+                if (s_last_clip) {
+                    duration_ms = s_last_clip->duration_ms();
+                }
+            }
             s_codec->EnableInput(false);
+            ESP_LOGI(kTag, "Recording ended: reason=max_duration duration_ms=%lu",
+                     static_cast<unsigned long>(duration_ms));
             Notify();
         }
     }
@@ -674,21 +683,33 @@ esp_err_t Finish()
         }
     }
 
+    uint32_t duration_ms = 0;
+    if (had_recording) {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (s_last_clip) {
+            duration_ms = s_last_clip->duration_ms();
+        }
+    }
     StopPreviewTimer();
     if (s_codec != nullptr) {
         s_codec->EnableInput(false);
     }
-    ESP_LOGI(kTag, "Recording finished: had_recording=%d", had_recording ? 1 : 0);
+    ESP_LOGI(kTag, "Recording ended: reason=finished duration_ms=%lu",
+             static_cast<unsigned long>(duration_ms));
     Notify();
     return ESP_OK;
 }
 
 esp_err_t Cancel()
 {
+    uint32_t duration_ms = 0;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         if (!s_initialized) {
             return ESP_ERR_INVALID_STATE;
+        }
+        if (s_recording) {
+            duration_ms = static_cast<uint32_t>((s_clip_buffer.sample_count() * 1000ULL) / kSampleRateHz);
         }
         s_capture_armed = false;
         s_recording = false;
@@ -706,7 +727,8 @@ esp_err_t Cancel()
     if (s_codec != nullptr) {
         s_codec->EnableInput(false);
     }
-    ESP_LOGI(kTag, "Recording canceled");
+    ESP_LOGI(kTag, "Recording ended: reason=canceled duration_ms=%lu",
+             static_cast<unsigned long>(duration_ms));
     Notify();
     return ESP_OK;
 }

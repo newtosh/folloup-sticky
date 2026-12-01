@@ -185,7 +185,7 @@ footer_runtime::LayoutState FooterLayoutForScreen(display_service::ScreenId scre
     footer_runtime::LayoutState layout = {};
     layout.visible = true;
     // Footer order left -> right: Home, Todos, Sticky, Settings, Mute (global_footer.cpp).
-    // Time and Wi-Fi moved into Settings (Time & sleep, Wi-Fi & AP); Notes stays on the Home menu.
+    // Time and Wi-Fi moved into Settings (Time & sleep, Wi-Fi); Notes stays on the Home menu.
     // Home button is always visible, including on the home screen itself (tapping it
     // there does a full-screen refresh via HandleFooterActivate -> ShowHomeScreen(kFull)).
     layout.show_home = true;
@@ -1313,7 +1313,7 @@ void HandleWifiEvent(const wifi_service::Event& event, void*)
 
 // Up one page level from `screen`; shared by ACTION double-click, FN double-click, and the
 // on-screen back chevrons.
-// Settings sub-page -> Settings root; Wi-Fi network -> Settings > Wi-Fi & AP; Time setting ->
+// Settings sub-page -> Settings root; Wi-Fi network -> Settings > Wi-Fi; Time setting ->
 // Settings > Time & sleep; Details -> the list it came from; tutorial opened from Settings ->
 // Settings > About & help; everything else (Settings root included) -> Home.
 void ShowParentScreen(display_service::ScreenId screen, const char* source)
@@ -1328,7 +1328,7 @@ void ShowParentScreen(display_service::ScreenId screen, const char* source)
         settings_page_runtime::RequestSection(SettingsSection::kAbout, SettingsAction::kShowTutorial);
         err = ShowSettingsScreen(display_service::RefreshMode::kFull);
     } else if (screen == display_service::ScreenId::kWifi) {
-        ESP_LOGI(kTag, "%s: Wi-Fi network -> Settings > Wi-Fi & AP", source);
+        ESP_LOGI(kTag, "%s: Wi-Fi network -> Settings > Wi-Fi", source);
         settings_page_runtime::RequestSection(SettingsSection::kConnect,
                                               SettingsAction::kOpenWifiNetwork);
         err = ShowSettingsScreen(display_service::RefreshMode::kFull);

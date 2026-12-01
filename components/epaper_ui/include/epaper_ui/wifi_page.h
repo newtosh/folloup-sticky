@@ -24,7 +24,7 @@ enum class WifiPageItemId : uint8_t {
 struct WifiPageState {
     int navigation_focus_index = -1;
     std::string title_text = "Wi-Fi network";
-    // Child of Settings > Wi-Fi & AP: back chevron before the title (first focus stop).
+    // Child of Settings > Wi-Fi: back chevron before the title (first focus stop).
     bool show_back = false;
     bool back_selected = false;
     NetworkListState network_list = {};

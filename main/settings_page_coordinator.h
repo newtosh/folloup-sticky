@@ -101,6 +101,8 @@ public:
     static const char* SectionName(SettingsSection section);
 
 private:
+    // Live portal lines. Notes are string_views, so the text has to outlive BuildState.
+    mutable char portal_hint_[6][48] = {};
     SettingsSection section_ = SettingsSection::kRoot;
     bool clear_key_armed_ = false;
     page_navigation::NavigationModel navigation_model_ =

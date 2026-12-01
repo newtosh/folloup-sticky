@@ -10,6 +10,10 @@
   <body>
     <main role="main" aria-label="Followup Setup">
       <div id="followupLogo" class="followup-logo" aria-hidden="true"></div>
+      <p style="text-align:center;font-size:0.85rem;margin:0 0 1rem">
+        On Wi-Fi, open the device's address or its followup-xxxxxx.local name.
+        The Followup-XXXX setup network is only there when the device has not joined Wi-Fi.
+      </p>
 
       <div class="connected-components">
         <ui-network-status id="wifiStatusCard"></ui-network-status>
@@ -17,7 +21,7 @@
         <ui-bottom-sheet
           id="wifiSettingsSheet"
           title="WiFi Settings"
-          description="Scan for available networks and connect your Followup to WiFi."
+          description="On your Wi-Fi, this page is the device's address. The Followup setup network is only used when the device has not joined a network."
         >
           <ui-icon-button
             id="wifiSettingsCloseBtn"

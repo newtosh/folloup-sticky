@@ -286,10 +286,17 @@ ButtonResult ApplySettingsActivateResult(const settings_page_interactions::Activ
     callbacks.refresh = []() {
         ApplySettingsPageStateUpdate(display_service::RefreshMode::kPartial);
     };
-    // Gemini key page: the access point is how the key gets typed in (phone, 192.168.71.1). It
-    // is never persisted, so it is off again after a restart.
+    // The portal is the LAN address once Wi-Fi has joined. The setup AP is only the
+    // fallback, and it stays off after a restart unless that fallback is in use.
     callbacks.turn_on_access_point = []() {
         const wifi_service::UiState state = wifi_service::GetUiState();
+        if (state.connected && !state.access_point_mode) {
+            epaper_ui::ToastState toast = {};
+            toast.visible = true;
+            toast.body_text = state.ap_url.empty() ? "Portal is on Wi-Fi" : state.ap_url;
+            (void)overlay_runtime::ShowToastForDuration(toast, 2500);
+            return;
+        }
         wifi_service::SetAccessPointEnabled(!state.access_point_mode);
     };
     callbacks.toggle_todoist = []() {
@@ -353,6 +360,16 @@ ButtonResult ApplySettingsActivateResult(const settings_page_interactions::Activ
     };
     callbacks.toggle_access_point = []() {
         const wifi_service::UiState state = wifi_service::GetUiState();
+        if (state.connected && !state.access_point_mode) {
+            epaper_ui::ToastState toast = {};
+            toast.visible = true;
+            toast.body_text = state.mdns_host.empty() ? state.ap_url : state.mdns_host;
+            if (toast.body_text.empty()) {
+                toast.body_text = "Portal is on Wi-Fi";
+            }
+            (void)overlay_runtime::ShowToastForDuration(toast, 2500);
+            return;
+        }
         wifi_service::SetAccessPointEnabled(!state.access_point_mode);
     };
     callbacks.show_format_sd_modal = []() {

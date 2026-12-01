@@ -121,7 +121,7 @@ Current blockers:
 - shutdown pending, including the shutdown confirmation modal
 - display refresh active
 - app-declared storage write activity
-- Wi-Fi access-point setup mode
+- setup access point (only when the device has not joined Wi-Fi, or a phone is still on it)
 - SNTP time sync in progress
 
 Plain USB power does not block auto sleep.

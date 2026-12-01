@@ -4,8 +4,8 @@ menu "Folloup Settings"
         string "Wi-Fi AP prefix"
         default "Followup"
         help
-            Prefix used when the device enters Wi-Fi access-point setup mode.
-            The full AP SSID appends the last three Wi-Fi MAC bytes.
+            Prefix for the setup access point, used only when the device has
+            not joined a known network. The SSID appends the last three MAC bytes.
 
     config FOLLOWUP_WIFI_STA_SSID
         string "Built-in Wi-Fi SSID"
@@ -25,8 +25,9 @@ menu "Folloup Settings"
         bool "Start Wi-Fi in AP setup mode"
         default n
         help
-            Start the Wi-Fi backend in access-point setup mode on boot instead
-            of first attempting saved or built-in station credentials.
+            Boot straight into the setup access point instead of trying a
+            saved network first. Left off, the access point stays down after
+            restart unless no known network can be joined.
 
     config FOLLOWUP_TIME_SYNC_DEFAULT_ENABLED
         bool "Enable clock sync by default"
