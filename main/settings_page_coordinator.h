@@ -6,6 +6,7 @@
 
 #include "epaper_ui/settings_page.h"
 #include "gemini_service.h"
+#include "todoist_service.h"
 #include "page_navigation/navigation_model.h"
 #include "page_navigation/roving_focus.h"
 #include "power_service.h"
@@ -20,6 +21,7 @@ enum class SettingsSection : uint8_t {
     kRoot = 0,
     kConnect,
     kGemini,
+    kTodoist,
     kTimeSleep,
     kPower,
     kSound,
@@ -31,6 +33,7 @@ enum class SettingsAction : uint8_t {
     kNone = 0,
     kOpenConnect,
     kOpenGemini,
+    kOpenTodoist,
     kOpenTimeSleep,
     kOpenPower,
     kOpenSound,
@@ -47,6 +50,8 @@ enum class SettingsAction : uint8_t {
     kTurnOnAccessPoint,
     kClearGeminiKey,
     kCycleGeminiModel,
+    kToggleTodoist,
+    kTestTodoist,
     kShutDown,
 };
 
@@ -57,6 +62,8 @@ struct SettingsInputs {
     bool has_storage_stats = false;
     storage_service::StorageStats storage_stats = {};
     gemini_service::SettingsSnapshot gemini = {};
+    todoist_service::Settings todoist = {};
+    std::string todoist_error = {};
     timezone_service::Snapshot time = {};
     std::string clock_text = {};
     int battery_percent = -1;

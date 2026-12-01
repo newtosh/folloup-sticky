@@ -14,6 +14,7 @@
 #include "gemini_service.h"
 #include "playback_service.h"
 #include "storage_service.h"
+#include "todoist_service.h"
 #include "system_sound_service.h"
 
 namespace recording_session_service {
@@ -841,6 +842,9 @@ void FinishTranscriptSave(void* raw)
     }
     const recording_archive_service::SaveResult save_result =
         recording_archive_service::SaveTranscript(job->recording_id, job->transcript);
+    if (save_result.transcript_saved) {
+        todoist_service::OnTranscriptSaved(job->recording_id, job->transcript);
+    }
     ESP_LOGI(kTag,
              "Transcript save result: success=%d transcript_saved=%d metadata_saved=%d error=%s",
              save_result.success ? 1 : 0, save_result.transcript_saved ? 1 : 0,

@@ -11,6 +11,7 @@
 #include "overlay_runtime.h"
 #include "page_navigation/page_focus_projection.h"
 #include "recording_archive_service.h"
+#include "todoist_service.h"
 #include "todos_page_coordinator.h"
 #include "ui_refresh_runtime.h"
 
@@ -26,6 +27,7 @@ enum class ItemAction : uint8_t {
     kViewDetails,
     kFollowUp,
     kComplete,
+    kRefresh,
     kDelete,
     kClose,
 };
@@ -36,6 +38,7 @@ struct SelectedEntrySnapshot {
     bool valid = false;
     std::string recording_id = {};
     std::string recording_path = {};
+    std::string todoist_id = {};
     bool follow_up = false;
     bool follow_up_completed = false;
     bool completed = false;
@@ -286,26 +289,40 @@ bool ShowItemActionsModal()
             .valid = true,
             .recording_id = entry->recording_id,
             .recording_path = entry->recording_path,
+            .todoist_id = entry->todoist_id,
             .follow_up = entry->follow_up,
             .follow_up_completed = entry->follow_up_completed,
             .completed = entry->completed,
         };
         s_item_actions.clear();
         modal.title_text = "Todo";
+        if (todoist_service::GetSettings().enabled) {
+            modal.items.push_back({"Refresh inbox"});
+            s_item_actions.push_back(ItemAction::kRefresh);
+        }
+        const bool remote = entry->recording_id.empty() && !entry->todoist_id.empty();
         // Only offered when the row actually has audio on the card; a transcript-only
         // entry would otherwise show an action that silently does nothing.
-        if (!entry->recording_path.empty()) {
+        if (!remote && !entry->recording_path.empty()) {
             modal.items.push_back({"Play recording"});
             s_item_actions.push_back(ItemAction::kPlayRecording);
         }
-        modal.items.push_back({"View details"});
-        s_item_actions.push_back(ItemAction::kViewDetails);
-        modal.items.push_back({entry->follow_up ? "Remove follow-up" : "Follow up"});
-        s_item_actions.push_back(ItemAction::kFollowUp);
-        modal.items.push_back({entry->completed ? "Mark incomplete" : "Complete"});
-        s_item_actions.push_back(ItemAction::kComplete);
-        modal.items.push_back({"Delete"});
-        s_item_actions.push_back(ItemAction::kDelete);
+        if (!remote) {
+            modal.items.push_back({"View details"});
+            s_item_actions.push_back(ItemAction::kViewDetails);
+        }
+        if (!remote) {
+            modal.items.push_back({entry->follow_up ? "Remove follow-up" : "Follow up"});
+            s_item_actions.push_back(ItemAction::kFollowUp);
+        }
+        if (!remote || !entry->completed) {
+            modal.items.push_back({entry->completed ? "Mark incomplete" : "Complete"});
+            s_item_actions.push_back(ItemAction::kComplete);
+        }
+        if (!remote) {
+            modal.items.push_back({"Delete"});
+            s_item_actions.push_back(ItemAction::kDelete);
+        }
         modal.items.push_back({"Close"});
         s_item_actions.push_back(ItemAction::kClose);
         modal.selected_index = 0;
@@ -362,7 +379,15 @@ bool HandleItemActionSelection(int selected_index)
             }
             break;
         }
+        case ItemAction::kRefresh:
+            todoist_service::RequestRefresh();
+            break;
         case ItemAction::kComplete: {
+            if (entry.recording_id.empty()) {
+                todoist_service::EnqueueClose(entry.todoist_id);
+                (void)SyncFromArchive(true);
+                break;
+            }
             const bool next_completed = !entry.completed;
             // Optimistic checkbox toggle, then persist; revert on failure. MarkRecordingCompleted
             // re-aggregates the archive counts so the dashboard reflects the change.
@@ -370,6 +395,8 @@ bool HandleItemActionSelection(int selected_index)
             if (!recording_archive_service::MarkRecordingCompleted(entry.recording_id,
                                                                    next_completed)) {
                 SetEntryChecked(entry.recording_id, entry.completed);
+            } else if (next_completed && !entry.todoist_id.empty()) {
+                todoist_service::EnqueueClose(entry.todoist_id);
             }
             break;
         }

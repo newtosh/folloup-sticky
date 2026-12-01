@@ -30,6 +30,9 @@ struct RecordingMetadata {
     bool completed = false;
     bool follow_up = false;
     bool follow_up_completed = false;
+    // Stable id sent as X-Request-Id, and the relay's task id after a successful send.
+    std::string request_id = {};
+    std::string todoist_id = {};
 };
 
 // A single archived recording, resolved from its sidecar files on the SD card.
@@ -113,6 +116,11 @@ bool MarkRecordingFollowUp(const std::string& recording_id, bool follow_up,
                            bool follow_up_completed);
 // Change a recording's tag (e.g. turn a Note into a Task) and re-aggregate the archive counts.
 bool UpdateRecordingTag(const std::string& recording_id, RecordingTag tag);
+// Read one sidecar. SD I/O on the caller. False when the recording is missing.
+bool ReadRecordingMetadata(const std::string& recording_id, RecordingMetadata* out);
+// Write the Todoist request id and task id into the sidecar. Does not rescan or touch NVS.
+bool SetRecordingTodoistLink(const std::string& recording_id, const std::string& request_id,
+                             const std::string& todoist_id);
 
 SaveResult SaveClip(const recording_service::RecordedClip& clip,
                     const SaveOptions& options = {});

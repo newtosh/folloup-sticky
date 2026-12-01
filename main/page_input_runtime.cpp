@@ -6,6 +6,7 @@
 
 #include "feedback_service.h"
 #include "gemini_service.h"
+#include "todoist_service.h"
 
 #include "dashboard_page_interactions.h"
 #include "dashboard_page_runtime.h"
@@ -290,6 +291,28 @@ ButtonResult ApplySettingsActivateResult(const settings_page_interactions::Activ
     callbacks.turn_on_access_point = []() {
         const wifi_service::UiState state = wifi_service::GetUiState();
         wifi_service::SetAccessPointEnabled(!state.access_point_mode);
+    };
+    callbacks.toggle_todoist = []() {
+        const todoist_service::Settings settings = todoist_service::GetSettings();
+        epaper_ui::ToastState toast = {};
+        toast.visible = true;
+        if (!settings.has_url || !settings.has_key) {
+            toast.body_text = "Set Todoist from the portal";
+            (void)overlay_runtime::ShowToastForDuration(toast, 2000);
+            return;
+        }
+        const bool enabled = !settings.enabled;
+        (void)todoist_service::ApplySettings(nullptr, nullptr, &enabled, false);
+        toast.body_text = enabled ? "Todoist on" : "Todoist off";
+        (void)overlay_runtime::ShowToastForDuration(toast, 1500);
+        ApplySettingsPageStateUpdate(display_service::RefreshMode::kPartial);
+    };
+    callbacks.test_todoist = []() {
+        epaper_ui::ToastState toast = {};
+        toast.visible = true;
+        toast.body_text = "Testing Todoist...";
+        (void)overlay_runtime::ShowToastForDuration(toast, 1500);
+        todoist_service::RequestTest();
     };
     callbacks.cycle_gemini_model = []() {
         const gemini_service::Result cycled = gemini_service::CycleStoredModel();

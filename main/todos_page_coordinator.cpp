@@ -1,9 +1,11 @@
 #include "todos_page_coordinator.h"
 
 #include <algorithm>
+#include <ctime>
 
 #include "project_assets.h"
 #include "timeline_format.h"
+#include "todoist_service.h"
 
 namespace {
 
@@ -48,7 +50,45 @@ void TodosPageCoordinator::BuildGroups(const std::vector<RecordingEntry>& record
         return EntryUnixSeconds(*a) > EntryUnixSeconds(*b);
     });
 
+    const todoist_service::InboxView inbox = todoist_service::CopyInbox();
+    if (inbox.have_cache) {
+        char stamp[8] = "sync";
+        if (inbox.synced_unix > 0) {
+            const time_t when = static_cast<time_t>(inbox.synced_unix);
+            struct tm local = {};
+            localtime_r(&when, &local);
+            std::strftime(stamp, sizeof(stamp), "%H:%M", &local);
+        }
+        TimelineGroup group = {};
+        group.date_key = "inbox";
+        group.label_text = std::string("Inbox ") + stamp;
+        for (const todoist_service::InboxItem& item : inbox.tasks) {
+            TimelineEntry timeline_entry = {};
+            timeline_entry.todoist_id = item.id;
+            timeline_entry.item.header.icon_asset =
+                project_assets::GetIcon(EmbeddedIconId::kTaskStart);
+            timeline_entry.item.header.time_text = item.due;
+            timeline_entry.item.header.tag_text = item.priority >= 4 ? "!" : "";
+            timeline_entry.item.body_text = item.content.empty() ? "Todoist" : item.content;
+            timeline_entry.item.accessory.kind = epaper_ui::ListItemAccessoryKind::kCheckbox;
+            group.entries.push_back(std::move(timeline_entry));
+        }
+        timeline_groups_.push_back(std::move(group));
+    }
+
     for (const RecordingEntry* entry_ptr : sorted) {
+        if (!entry_ptr->metadata.todoist_id.empty()) {
+            bool shown_in_inbox = false;
+            for (const todoist_service::InboxItem& item : inbox.tasks) {
+                if (item.id == entry_ptr->metadata.todoist_id) {
+                    shown_in_inbox = true;
+                    break;
+                }
+            }
+            if (shown_in_inbox) {
+                continue;
+            }
+        }
         const RecordingEntry& entry = *entry_ptr;
         const std::string date_key =
             !entry.metadata.created_local_date.empty()
@@ -74,6 +114,7 @@ void TodosPageCoordinator::BuildGroups(const std::vector<RecordingEntry>& record
         TimelineEntry timeline_entry = {};
         timeline_entry.recording_id = entry.recording_id;
         timeline_entry.recording_path = entry.recording_path;
+        timeline_entry.todoist_id = entry.metadata.todoist_id;
         timeline_entry.follow_up = entry.metadata.follow_up;
         timeline_entry.follow_up_completed = entry.metadata.follow_up_completed;
         timeline_entry.completed = entry.metadata.completed;

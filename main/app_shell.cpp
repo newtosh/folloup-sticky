@@ -30,6 +30,7 @@
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "gemini_service.h"
+#include "todoist_service.h"
 #include "log_capture.h"
 #include "imu_service.h"
 #include "input_focus_runtime.h"
@@ -350,6 +351,7 @@ esp_err_t ShowTodosScreen(display_service::RefreshMode refresh_mode)
         ESP_LOGW(kTag, "Footer sync before todos screen failed: %s", esp_err_to_name(footer_err));
     }
     // Build the timeline from the archive (SD read) before showing.
+    todoist_service::RequestRefreshIfStale();
     const esp_err_t sync_err = todos_page_runtime::SyncFromArchive(false);
     if (sync_err != ESP_OK && sync_err != ESP_ERR_INVALID_STATE) {
         ESP_LOGW(kTag, "Todos page sync before show failed: %s", esp_err_to_name(sync_err));
@@ -1214,6 +1216,7 @@ void RegisterWifiBackendRoutes(httpd_handle_t server, void*)
 {
     timezone_service::RegisterPortalRoutes(server);
     gemini_service::RegisterPortalRoutes(server);
+    todoist_service::RegisterPortalRoutes(server);
     log_capture::RegisterPortalRoutes(server);
 }
 
@@ -1281,6 +1284,7 @@ void HandleWifiEvent(const wifi_service::Event& event, void*)
              event.ui_state.ap_url.empty() ? "<none>" : event.ui_state.ap_url.c_str(),
              event.ui_state.rssi);
     timezone_service::SetNetworkConnected(event.ui_state.connected);
+    todoist_service::SetNetworkUp(event.ui_state.connected);
     gemini_service::SetNetworkState(event.ui_state.connected,
                                     event.ui_state.access_point_mode);
 
@@ -1821,6 +1825,7 @@ void DecorateStatusJson(cJSON* root, void*)
     cJSON_AddNumberToObject(root, "gemini_last_error_http", failure.http_status);
     cJSON_AddNumberToObject(root, "gemini_last_error_ms", failure.at_ms);
     cJSON_AddNumberToObject(root, "gemini_error_count", failure.count);
+    todoist_service::AppendStatusJson(root);
 
     const power_service::PmicPowerReason reason = power_service::GetPmicPowerReason();
     cJSON* pmic = cJSON_AddObjectToObject(root, "pmic");
@@ -1922,6 +1927,22 @@ void InitTimezoneService()
     }
 }
 
+void HandleTodoistEvent(const todoist_service::Event& event, void*)
+{
+    if (event.test_finished && !event.message.empty()) {
+        epaper_ui::ToastState toast = {};
+        toast.visible = true;
+        toast.body_text = event.message;
+        (void)overlay_runtime::ShowToastForDuration(toast, 2500);
+    }
+    if (event.inbox_changed && ScreenActiveForRefresh(display_service::ScreenId::kTodos)) {
+        (void)todos_page_runtime::SyncFromArchive(true);
+    }
+    if (ScreenActiveForRefresh(display_service::ScreenId::kSettings)) {
+        (void)SyncSettingsPageState(true);
+    }
+}
+
 void HandleRecordingArchiveEvent(const recording_archive_service::Event&, void*)
 {
     const bool home_active = ScreenActiveForRefresh(display_service::ScreenId::kHome);
@@ -1968,6 +1989,12 @@ void InitRecordingArchiveService()
 {
     recording_archive_service::SetEventHandler(HandleRecordingArchiveEvent, nullptr);
     recording_archive_service::Init();
+}
+
+void InitTodoistService()
+{
+    todoist_service::SetEventHandler(HandleTodoistEvent, nullptr);
+    todoist_service::Init();
 }
 
 void InitGeminiService()
@@ -2143,6 +2170,7 @@ void Run()
     InitTimezoneService();
     InitRecordingArchiveService();
     InitGeminiService();
+    InitTodoistService();
     InitWifiService();
     wifi_service::SetStatusJsonDecorator(&DecorateStatusJson, nullptr);
     InitRecordingService();

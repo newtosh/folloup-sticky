@@ -271,6 +271,12 @@ std::string SerializeMetadata(const ArchiveMetadata& metadata)
     cJSON_AddBoolToObject(root, "completed", metadata.completed);
     cJSON_AddBoolToObject(root, "follow_up", metadata.follow_up);
     cJSON_AddBoolToObject(root, "follow_up_completed", metadata.follow_up_completed);
+    if (!metadata.request_id.empty()) {
+        cJSON_AddStringToObject(root, "request_id", metadata.request_id.c_str());
+    }
+    if (!metadata.todoist_id.empty()) {
+        cJSON_AddStringToObject(root, "todoist_id", metadata.todoist_id.c_str());
+    }
 
     char* raw = cJSON_PrintUnformatted(root);
     std::string json = raw != nullptr ? raw : "";
@@ -339,6 +345,14 @@ bool ParseMetadata(const std::string& json, ArchiveMetadata* metadata)
     parsed.follow_up = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "follow_up"));
     parsed.follow_up_completed =
         cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "follow_up_completed"));
+    cJSON* request_id = cJSON_GetObjectItemCaseSensitive(root, "request_id");
+    if (cJSON_IsString(request_id) && request_id->valuestring != nullptr) {
+        parsed.request_id = request_id->valuestring;
+    }
+    cJSON* todoist_id = cJSON_GetObjectItemCaseSensitive(root, "todoist_id");
+    if (cJSON_IsString(todoist_id) && todoist_id->valuestring != nullptr) {
+        parsed.todoist_id = todoist_id->valuestring;
+    }
 
     cJSON_Delete(root);
     *metadata = parsed;
@@ -680,6 +694,9 @@ struct MutateContext {
     bool follow_up_completed = false;
     bool set_tag = false;
     RecordingTag tag = RecordingTag::kNote;
+    bool set_todoist = false;
+    std::string request_id;
+    std::string todoist_id;
     bool applied = false;
 };
 
@@ -711,6 +728,10 @@ esp_err_t MutateMetadataOnMountedFilesystem(const char* mount_point, void* conte
     }
     if (mutate->set_tag) {
         metadata.tag = mutate->tag;
+    }
+    if (mutate->set_todoist) {
+        metadata.request_id = mutate->request_id;
+        metadata.todoist_id = mutate->todoist_id;
     }
 
     const std::string updated = SerializeMetadata(metadata);
@@ -1297,6 +1318,58 @@ bool UpdateRecordingTag(const std::string& recording_id, RecordingTag tag)
         // Re-aggregate so the tag move (e.g. Note -> Task) is reflected in the dashboard counts.
         (void)Refresh();
     }
+    return context.applied;
+}
+
+struct ReadMetadataContext {
+    const char* recording_id = nullptr;
+    RecordingMetadata* out = nullptr;
+    bool found = false;
+};
+
+esp_err_t ReadMetadataOnMountedFilesystem(const char* mount_point, void* raw)
+{
+    auto* read = static_cast<ReadMetadataContext*>(raw);
+    if (mount_point == nullptr || read == nullptr || read->recording_id == nullptr ||
+        read->out == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    std::string base_path;
+    if (!ResolveExistingBasePath(mount_point, read->recording_id, &base_path)) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    std::string json;
+    if (!ReadTextFile(base_path + ".json", &json) || !ParseMetadata(json, read->out)) {
+        return ESP_FAIL;
+    }
+    read->found = true;
+    return ESP_OK;
+}
+
+bool ReadRecordingMetadata(const std::string& recording_id, RecordingMetadata* out)
+{
+    if (recording_id.empty() || out == nullptr) {
+        return false;
+    }
+    ReadMetadataContext context = {};
+    context.recording_id = recording_id.c_str();
+    context.out = out;
+    (void)storage_service::RunWithMountedFilesystem(ReadMetadataOnMountedFilesystem, &context);
+    return context.found;
+}
+
+bool SetRecordingTodoistLink(const std::string& recording_id, const std::string& request_id,
+                             const std::string& todoist_id)
+{
+    if (recording_id.empty()) {
+        return false;
+    }
+    MutateContext context = {};
+    context.recording_id = recording_id.c_str();
+    context.set_todoist = true;
+    context.request_id = request_id;
+    context.todoist_id = todoist_id;
+    (void)storage_service::RunWithMountedFilesystem(MutateMetadataOnMountedFilesystem, &context);
     return context.applied;
 }
 

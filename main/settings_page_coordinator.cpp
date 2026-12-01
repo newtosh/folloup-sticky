@@ -27,6 +27,9 @@ enum class Value : uint8_t {
     kGeminiSummary,
     kGeminiDetail,
     kGeminiModel,
+    kTodoistSummary,
+    kTodoistUrl,
+    kTodoistKey,
     kClock,
     kTimezoneCity,
     kTimeSource,
@@ -68,6 +71,7 @@ constexpr EntryDef kRootEntries[] = {
     {kHeader, "Connect"},
     {kRow, "Wi-Fi & AP", SettingsAction::kOpenConnect, Value::kWifiSummary},
     {kRow, "Gemini key", SettingsAction::kOpenGemini, Value::kGeminiSummary},
+    {kRow, "Todoist", SettingsAction::kOpenTodoist, Value::kTodoistSummary},
     {kHeader, "Device"},
     {kRow, "Time & sleep", SettingsAction::kOpenTimeSleep, Value::kClock},
     {kRow, "Power & battery", SettingsAction::kOpenPower, Value::kBatterySummary},
@@ -97,6 +101,17 @@ constexpr EntryDef kGeminiEntries[] = {
     {kNote, "your phone, open 192.168.71.1."},
     {kButton, "Turn on access point", SettingsAction::kTurnOnAccessPoint},
     {kButton, "Clear key", SettingsAction::kClearGeminiKey},
+};
+
+constexpr EntryDef kTodoistEntries[] = {
+    {kHeader, "Relay"},
+    {kToggle, "Enabled", SettingsAction::kToggleTodoist},
+    {kRow, "URL", SettingsAction::kNone, Value::kTodoistUrl},
+    {kRow, "Key", SettingsAction::kNone, Value::kTodoistKey},
+    {kButton, "Test connection", SettingsAction::kTestTodoist},
+    {kNote, "Set the URL and key from the"},
+    {kNote, "setup portal at 192.168.71.1."},
+    {kButton, "Turn on access point", SettingsAction::kTurnOnAccessPoint},
 };
 
 constexpr EntryDef kTimeSleepEntries[] = {
@@ -153,6 +168,8 @@ constexpr SectionDef kSections[] = {
      static_cast<int>(std::size(kConnectEntries))},
     {SettingsSection::kGemini, "Gemini key", kGeminiEntries,
      static_cast<int>(std::size(kGeminiEntries))},
+    {SettingsSection::kTodoist, "Todoist", kTodoistEntries,
+     static_cast<int>(std::size(kTodoistEntries))},
     {SettingsSection::kTimeSleep, "Time & sleep", kTimeSleepEntries,
      static_cast<int>(std::size(kTimeSleepEntries))},
     {SettingsSection::kPower, "Power & battery", kPowerEntries,
@@ -167,6 +184,7 @@ constexpr SectionDef kSections[] = {
 static_assert(std::size(kRootEntries) <= epaper_ui::kSettingsMaxEntries);
 static_assert(std::size(kConnectEntries) <= epaper_ui::kSettingsMaxEntries);
 static_assert(std::size(kGeminiEntries) <= epaper_ui::kSettingsMaxEntries);
+static_assert(std::size(kTodoistEntries) <= epaper_ui::kSettingsMaxEntries);
 static_assert(std::size(kTimeSleepEntries) <= epaper_ui::kSettingsMaxEntries);
 static_assert(std::size(kPowerEntries) <= epaper_ui::kSettingsMaxEntries);
 static_assert(std::size(kSoundEntries) <= epaper_ui::kSettingsMaxEntries);
@@ -351,6 +369,25 @@ void FormatValue(const EntryDef& entry, const SettingsInputs& in, char* out)
             Copy(out, name.empty() ? std::string_view("gemini-3.5-flash-lite") : name);
             return;
         }
+        case Value::kTodoistSummary:
+            Copy(out, in.todoist.enabled ? "On" : "Off");
+            return;
+        case Value::kTodoistUrl: {
+            std::string_view url = in.todoist.url;
+            if (url.compare(0, 8, "https://") == 0) {
+                url.remove_prefix(8);
+            }
+            Copy(out, url.empty() ? std::string_view("Not set") : url);
+            return;
+        }
+        case Value::kTodoistKey:
+            if (in.todoist.has_key) {
+                std::snprintf(out, epaper_ui::kSettingsValueMaxLength, "Set (...%.4s)",
+                              in.todoist.key_last4.c_str());
+            } else {
+                Copy(out, "Not set");
+            }
+            return;
         case Value::kClock:
             Copy(out, in.clock_text.empty() ? std::string_view("--:--") : std::string_view(in.clock_text));
             return;
@@ -523,6 +560,9 @@ void SettingsPageCoordinator::BuildState(const SettingsInputs& inputs,
             case SettingsAction::kToggleSounds:
                 state.toggle_on = !inputs.sounds_muted;
                 break;
+            case SettingsAction::kToggleTodoist:
+                state.toggle_on = inputs.todoist.enabled;
+                break;
             case SettingsAction::kEnableOtg:
                 state.label = OtgLabel(inputs.storage.mode);
                 break;
@@ -565,6 +605,8 @@ SettingsSection SettingsPageCoordinator::SectionOpenedBy(SettingsAction action)
             return SettingsSection::kConnect;
         case SettingsAction::kOpenGemini:
             return SettingsSection::kGemini;
+        case SettingsAction::kOpenTodoist:
+            return SettingsSection::kTodoist;
         case SettingsAction::kOpenTimeSleep:
             return SettingsSection::kTimeSleep;
         case SettingsAction::kOpenPower:
@@ -587,6 +629,8 @@ SettingsAction SettingsPageCoordinator::ActionOpening(SettingsSection section)
             return SettingsAction::kOpenConnect;
         case SettingsSection::kGemini:
             return SettingsAction::kOpenGemini;
+        case SettingsSection::kTodoist:
+            return SettingsAction::kOpenTodoist;
         case SettingsSection::kTimeSleep:
             return SettingsAction::kOpenTimeSleep;
         case SettingsSection::kPower:

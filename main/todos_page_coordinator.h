@@ -18,6 +18,7 @@ public:
         epaper_ui::ListItemState item = {};
         std::string recording_id = {};
         std::string recording_path = {};
+        std::string todoist_id = {};
         bool follow_up = false;
         bool follow_up_completed = false;
         bool completed = false;

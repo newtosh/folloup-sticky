@@ -69,6 +69,10 @@ ActivateResult HandlePrimaryActivate(const SettingsPageCoordinator& coordinator)
             return Handled(ActivateIntent::kClearGeminiKey);
         case SettingsAction::kCycleGeminiModel:
             return Handled(ActivateIntent::kCycleGeminiModel);
+        case SettingsAction::kToggleTodoist:
+            return Handled(ActivateIntent::kToggleTodoist);
+        case SettingsAction::kTestTodoist:
+            return Handled(ActivateIntent::kTestTodoist);
         case SettingsAction::kShutDown:
             return Handled(ActivateIntent::kShutDown);
         default:
@@ -129,6 +133,12 @@ void ApplyPrimaryActivateResult(const ActivateResult& result,
             return;
         case ActivateIntent::kCycleGeminiModel:
             Run(callbacks.cycle_gemini_model);
+            return;
+        case ActivateIntent::kToggleTodoist:
+            Run(callbacks.toggle_todoist);
+            return;
+        case ActivateIntent::kTestTodoist:
+            Run(callbacks.test_todoist);
             return;
         case ActivateIntent::kShutDown:
             Run(callbacks.shut_down);
