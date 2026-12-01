@@ -59,6 +59,8 @@ void Init();
 void LoadDiskAsync();
 void SetEventHandler(EventHandler handler, void* context);
 void SetNetworkUp(bool connected);
+// While the setup AP is up, HTTP sync is held and resumed when it drops.
+void SetPortalActive(bool active);
 Settings GetSettings();
 Status GetStatus();
 void AppendStatusJson(cJSON* root);

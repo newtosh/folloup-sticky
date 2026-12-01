@@ -45,29 +45,45 @@ constexpr uint8_t kJobDrain = 1;
 constexpr uint8_t kJobRefresh = 2;
 constexpr uint8_t kJobTest = 4;
 
-struct PendingItem {
-    bool close = false;
-    std::string recording_id;
-    std::string request_id;
-    std::string todoist_id;
-    std::string text;
+// Retained copies live in PSRAM. malloc() of 2048 bytes or less stays in
+// internal RAM, and that region is also what lwIP's tcpip task needs for DMA.
+struct PodInbox {
+    char id[48];
+    char content[121];
+    char due[16];
+    int8_t priority;
 };
+
+struct PodPending {
+    uint8_t close;
+    char recording_id[48];
+    char request_id[40];
+    char todoist_id[48];
+    char text[501];
+};
+
+constexpr size_t kMaxInbox = 30;
+constexpr size_t kFileBytes = 24 * 1024;
+constexpr size_t kPsramCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 
 std::mutex s_mutex;
 bool s_initialized = false;
 bool s_enabled_flag = false;
 bool s_network_up = false;
-std::string s_url;
-std::string s_key;
+char* s_url = nullptr;
+char* s_key = nullptr;
 int64_t s_last_sync_unix = 0;
 int64_t s_last_refresh_us = 0;
-std::string s_last_error;
-std::vector<InboxItem> s_inbox;
-std::vector<PendingItem> s_pending;
+char* s_last_error = nullptr;
+PodInbox* s_inbox = nullptr;
+size_t s_inbox_count = 0;
+PodPending* s_pending = nullptr;
+size_t s_pending_count = 0;
 std::atomic<uint8_t> s_jobs{0};
 std::atomic<bool> s_worker{false};
 std::atomic<bool> s_disk_loaded{false};
 std::atomic<bool> s_load_started{false};
+std::atomic<bool> s_portal{false};
 EventHandler s_handler = nullptr;
 void* s_handler_context = nullptr;
 
@@ -103,7 +119,56 @@ std::string ReadNvsString(nvs_handle_t handle, const char* key)
 
 bool EnabledLocked()
 {
-    return s_enabled_flag && !s_url.empty() && !s_key.empty();
+    return s_enabled_flag && s_url != nullptr && s_url[0] != '\0' && s_key != nullptr &&
+           s_key[0] != '\0';
+}
+
+void SetPsramString(char** slot, const char* value)
+{
+    if (slot == nullptr) {
+        return;
+    }
+    heap_caps_free(*slot);
+    *slot = nullptr;
+    if (value == nullptr || value[0] == '\0') {
+        return;
+    }
+    const size_t n = std::strlen(value);
+    char* copy = static_cast<char*>(heap_caps_malloc(n + 1, kPsramCaps));
+    if (copy == nullptr) {
+        ESP_LOGW(kTag, "Todoist PSRAM string alloc failed bytes=%u", static_cast<unsigned>(n + 1));
+        return;
+    }
+    std::memcpy(copy, value, n + 1);
+    *slot = copy;
+}
+
+bool EnsureSlabsLocked()
+{
+    if (s_inbox == nullptr) {
+        s_inbox = static_cast<PodInbox*>(heap_caps_calloc(kMaxInbox, sizeof(PodInbox), kPsramCaps));
+    }
+    if (s_pending == nullptr) {
+        s_pending = static_cast<PodPending*>(
+            heap_caps_calloc(kMaxPending, sizeof(PodPending), kPsramCaps));
+    }
+    return s_inbox != nullptr && s_pending != nullptr;
+}
+
+void LogHeap(const char* where)
+{
+    ESP_LOGI(kTag, "Todoist heap (%s): int_free=%u int_largest=%u dma_free=%u dma_largest=%u",
+             where,
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(
+                 heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)));
+}
+
+bool PortalBlocks()
+{
+    return s_portal.load() || wifi_service::IsAccessPointMode();
 }
 
 void Notify(const Event& event)
@@ -135,22 +200,22 @@ std::string MakeUuid()
     return out;
 }
 
-void TruncateText(const std::string& text, char* out, size_t out_len)
+void TruncateText(const char* text, char* out, size_t out_len)
 {
     if (out == nullptr || out_len == 0) {
         return;
     }
-    size_t count = std::min(text.size(), static_cast<size_t>(30));
-    if (count >= out_len) {
-        count = out_len - 1;
+    out[0] = '\0';
+    if (text == nullptr) {
+        return;
     }
-    std::memcpy(out, text.data(), count);
+    size_t count = 0;
+    while (text[count] != '\0' && count < 30 && count + 1 < out_len) {
+        const char ch = text[count];
+        out[count] = (ch == '\n' || ch == '\r') ? ' ' : ch;
+        ++count;
+    }
     out[count] = '\0';
-    for (size_t i = 0; i < count; ++i) {
-        if (out[i] == '\n' || out[i] == '\r') {
-            out[i] = ' ';
-        }
-    }
 }
 
 struct HttpBody {
@@ -190,57 +255,94 @@ public:
 struct HttpResult {
     int status = 0;
     size_t bytes = 0;
-    std::string body;
-    std::string error;
+    char* body = nullptr;
+    char error[24] = {};
+
+    ~HttpResult() { heap_caps_free(body); }
+    HttpResult() = default;
+    HttpResult(const HttpResult&) = delete;
+    HttpResult& operator=(const HttpResult&) = delete;
+    HttpResult(HttpResult&& other) noexcept
+        : status(other.status), bytes(other.bytes), body(other.body)
+    {
+        std::memcpy(error, other.error, sizeof(error));
+        other.body = nullptr;
+        other.error[0] = '\0';
+    }
+    HttpResult& operator=(HttpResult&& other) noexcept
+    {
+        if (this != &other) {
+            heap_caps_free(body);
+            status = other.status;
+            bytes = other.bytes;
+            body = other.body;
+            std::memcpy(error, other.error, sizeof(error));
+            other.body = nullptr;
+        }
+        return *this;
+    }
 };
 
-HttpResult HttpRequest(const std::string& url, const std::string& key, bool post,
-                       const std::string& payload, const std::string& request_id)
+void SetError(HttpResult* result, const char* text)
+{
+    if (result == nullptr) {
+        return;
+    }
+    std::snprintf(result->error, sizeof(result->error), "%s", text != nullptr ? text : "");
+}
+
+HttpResult HttpRequest(const char* url, const char* key, bool post, const char* payload,
+                       const char* request_id)
 {
     HttpResult result = {};
     HttpBody body = {};
     body.cap = kMaxBodyBytes + 1;
-    body.data = static_cast<char*>(heap_caps_malloc(body.cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (body.data == nullptr) {
-        result.error = "no_mem";
+    body.data = static_cast<char*>(heap_caps_malloc(body.cap, kPsramCaps));
+    if (body.data == nullptr || url == nullptr) {
+        SetError(&result, "no_mem");
+        heap_caps_free(body.data);
+        body.data = nullptr;
         return result;
     }
     body.data[0] = '\0';
 
     ApPause pause;
     esp_http_client_config_t config = {};
-    config.url = url.c_str();
+    config.url = url;
     config.method = post ? HTTP_METHOD_POST : HTTP_METHOD_GET;
     config.timeout_ms = kHttpTimeoutMs;
+    // Larger than SPIRAM_MALLOC_ALWAYSINTERNAL so the client buffer prefers PSRAM.
+    config.buffer_size = 4096;
+    config.buffer_size_tx = 4096;
     config.crt_bundle_attach = esp_crt_bundle_attach;
     config.event_handler = &HttpEvent;
     config.user_data = &body;
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (client == nullptr) {
         heap_caps_free(body.data);
-        result.error = "http_init";
+        SetError(&result, "http_init");
         return result;
     }
-    if (!key.empty()) {
-        esp_http_client_set_header(client, "X-Device-Key", key.c_str());
+    if (key != nullptr && key[0] != '\0') {
+        esp_http_client_set_header(client, "X-Device-Key", key);
     }
     esp_http_client_set_header(client, "Accept", "application/json");
     esp_http_client_set_header(client, "User-Agent", "folloup-sticky");
     if (post) {
         esp_http_client_set_header(client, "Content-Type", "application/json");
-        if (!request_id.empty()) {
-            esp_http_client_set_header(client, "X-Request-Id", request_id.c_str());
+        if (request_id != nullptr && request_id[0] != '\0') {
+            esp_http_client_set_header(client, "X-Request-Id", request_id);
         }
-        esp_http_client_set_post_field(client, payload.c_str(), static_cast<int>(payload.size()));
+        const char* field = payload != nullptr ? payload : "";
+        esp_http_client_set_post_field(client, field, static_cast<int>(std::strlen(field)));
     }
     const esp_err_t err = esp_http_client_perform(client);
     result.status = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
     result.bytes = body.used;
-    result.body.assign(body.data, body.used);
-    heap_caps_free(body.data);
+    result.body = body.data;
     if (err != ESP_OK) {
-        result.error = "transport";
+        SetError(&result, "transport");
         result.status = 0;
     }
     return result;
@@ -260,9 +362,13 @@ const char* FindKey(const char* json, const char* key)
     return colon != nullptr ? colon + 1 : nullptr;
 }
 
-bool CopyJsonString(const char* value, std::string* out, size_t max_len)
+bool CopyJsonStringCap(const char* value, char* out, size_t out_len, size_t max_chars)
 {
-    if (value == nullptr || out == nullptr) {
+    if (out == nullptr || out_len == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    if (value == nullptr) {
         return false;
     }
     while (*value == ' ') {
@@ -272,17 +378,19 @@ bool CopyJsonString(const char* value, std::string* out, size_t max_len)
         return false;
     }
     ++value;
-    out->clear();
+    size_t n = 0;
+    const size_t limit = std::min(out_len - 1, max_chars);
     while (*value != '\0' && *value != '"') {
         char ch = *value++;
         if (ch == '\\' && *value != '\0') {
             const char esc = *value++;
             ch = esc == 'n' ? ' ' : esc;
         }
-        if (out->size() < max_len) {
-            out->push_back(ch);
+        if (n < limit) {
+            out[n++] = ch;
         }
     }
+    out[n] = '\0';
     return true;
 }
 
@@ -309,19 +417,15 @@ bool JsonBool(const char* json, const char* key)
     return std::strncmp(value, "true", 4) == 0;
 }
 
-std::string JsonError(const std::string& body)
+void ParseInboxTasks(const char* body, PodInbox* out, size_t* count)
 {
-    std::string error;
-    if (!CopyJsonString(FindKey(body.c_str(), "error"), &error, 48)) {
-        return {};
+    if (count != nullptr) {
+        *count = 0;
     }
-    return error;
-}
-
-void ParseInboxTasks(const std::string& body, std::vector<InboxItem>* out)
-{
-    out->clear();
-    const char* tasks = FindKey(body.c_str(), "tasks");
+    if (body == nullptr || out == nullptr || count == nullptr) {
+        return;
+    }
+    const char* tasks = FindKey(body, "tasks");
     if (tasks == nullptr) {
         return;
     }
@@ -330,22 +434,24 @@ void ParseInboxTasks(const std::string& body, std::vector<InboxItem>* out)
         return;
     }
     ++cursor;
-    while (out->size() < 30 && (cursor = std::strchr(cursor, '{')) != nullptr) {
+    while (*count < kMaxInbox && (cursor = std::strchr(cursor, '{')) != nullptr) {
         const char* end = std::strchr(cursor, '}');
         if (end == nullptr) {
             break;
         }
-        std::string object(cursor, static_cast<size_t>(end - cursor + 1));
-        InboxItem item = {};
-        CopyJsonString(FindKey(object.c_str(), "id"), &item.id, 64);
-        CopyJsonString(FindKey(object.c_str(), "c"), &item.content, 120);
-        CopyJsonString(FindKey(object.c_str(), "d"), &item.due, 16);
-        item.priority = CopyJsonInt(FindKey(object.c_str(), "p"), 1);
+        char object[320] = {};
+        const size_t n = std::min(sizeof(object) - 1, static_cast<size_t>(end - cursor + 1));
+        std::memcpy(object, cursor, n);
+        PodInbox item = {};
+        CopyJsonStringCap(FindKey(object, "id"), item.id, sizeof(item.id), sizeof(item.id) - 1);
+        CopyJsonStringCap(FindKey(object, "c"), item.content, sizeof(item.content), 120);
+        CopyJsonStringCap(FindKey(object, "d"), item.due, sizeof(item.due), sizeof(item.due) - 1);
+        item.priority = static_cast<int8_t>(CopyJsonInt(FindKey(object, "p"), 1));
         if (item.priority < 1 || item.priority > 4) {
             item.priority = 1;
         }
-        if (!item.id.empty()) {
-            out->push_back(std::move(item));
+        if (item.id[0] != '\0') {
+            out[(*count)++] = item;
         }
         cursor = end + 1;
     }
@@ -365,53 +471,148 @@ void AppendEscaped(std::string* out, const std::string& text)
     }
 }
 
-std::string SerializePending(const std::vector<PendingItem>& items)
+struct Writer {
+    char* data = nullptr;
+    size_t len = 0;
+    size_t cap = 0;
+    bool ok = false;
+};
+
+Writer MakeWriter(size_t cap)
 {
-    std::string json = "{\"items\":[";
-    for (size_t i = 0; i < items.size(); ++i) {
-        if (i != 0) {
-            json.push_back(',');
-        }
-        const PendingItem& item = items[i];
-        json += item.close ? "{\"op\":\"close\",\"tid\":\"" : "{\"op\":\"send\",\"rid\":\"";
-        AppendEscaped(&json, item.close ? item.todoist_id : item.recording_id);
-        if (!item.close) {
-            json += "\",\"uuid\":\"";
-            AppendEscaped(&json, item.request_id);
-            json += "\",\"text\":\"";
-            AppendEscaped(&json, item.text);
-        }
-        json += "\"}";
+    Writer writer = {};
+    writer.data = static_cast<char*>(heap_caps_malloc(cap, kPsramCaps));
+    writer.cap = writer.data != nullptr ? cap : 0;
+    writer.ok = writer.data != nullptr;
+    if (writer.data != nullptr && cap > 0) {
+        writer.data[0] = '\0';
     }
-    json += "]}";
-    return json;
+    return writer;
 }
 
-std::string SerializeInbox(int64_t synced, const std::vector<InboxItem>& items)
+bool WriteRaw(Writer* writer, const char* text)
 {
-    std::string json = "{\"synced\":" + std::to_string(synced) + ",\"tasks\":[";
-    for (size_t i = 0; i < items.size(); ++i) {
-        if (i != 0) {
-            json.push_back(',');
+    if (writer == nullptr || !writer->ok || text == nullptr) {
+        if (writer != nullptr) {
+            writer->ok = false;
         }
-        json += "{\"id\":\"";
-        AppendEscaped(&json, items[i].id);
-        json += "\",\"c\":\"";
-        AppendEscaped(&json, items[i].content);
-        json += "\",\"d\":\"";
-        AppendEscaped(&json, items[i].due);
-        json += "\",\"p\":";
-        json += std::to_string(items[i].priority);
-        json += "}";
+        return false;
     }
-    json += "]}";
-    return json;
+    const size_t n = std::strlen(text);
+    if (writer->len + n >= writer->cap) {
+        writer->ok = false;
+        return false;
+    }
+    std::memcpy(writer->data + writer->len, text, n);
+    writer->len += n;
+    writer->data[writer->len] = '\0';
+    return true;
+}
+
+bool WriteEscaped(Writer* writer, const char* text)
+{
+    if (text == nullptr) {
+        return writer != nullptr && writer->ok;
+    }
+    for (const unsigned char* cursor = reinterpret_cast<const unsigned char*>(text); *cursor != 0;
+         ++cursor) {
+        const unsigned char ch = *cursor;
+        char one[3] = {};
+        if (ch == '"' || ch == '\\') {
+            one[0] = '\\';
+            one[1] = static_cast<char>(ch);
+        } else if (ch == '\n' || ch == '\r' || ch < 0x20) {
+            one[0] = ' ';
+        } else {
+            one[0] = static_cast<char>(ch);
+        }
+        if (!WriteRaw(writer, one)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+char* SerializePending(size_t* out_len)
+{
+    if (out_len != nullptr) {
+        *out_len = 0;
+    }
+    Writer writer = MakeWriter(kFileBytes + 1);
+    if (!WriteRaw(&writer, "{\"items\":[")) {
+        heap_caps_free(writer.data);
+        return nullptr;
+    }
+    for (size_t i = 0; i < s_pending_count; ++i) {
+        if (i != 0 && !WriteRaw(&writer, ",")) {
+            break;
+        }
+        const PodPending& item = s_pending[i];
+        if (item.close != 0) {
+            if (!WriteRaw(&writer, "{\"op\":\"close\",\"tid\":\"") ||
+                !WriteEscaped(&writer, item.todoist_id) || !WriteRaw(&writer, "\"}")) {
+                break;
+            }
+        } else if (!WriteRaw(&writer, "{\"op\":\"send\",\"rid\":\"") ||
+                   !WriteEscaped(&writer, item.recording_id) ||
+                   !WriteRaw(&writer, "\",\"uuid\":\"") || !WriteEscaped(&writer, item.request_id) ||
+                   !WriteRaw(&writer, "\",\"text\":\"") || !WriteEscaped(&writer, item.text) ||
+                   !WriteRaw(&writer, "\"}")) {
+            break;
+        }
+    }
+    if (!writer.ok || !WriteRaw(&writer, "]}")) {
+        heap_caps_free(writer.data);
+        return nullptr;
+    }
+    if (out_len != nullptr) {
+        *out_len = writer.len;
+    }
+    return writer.data;
+}
+
+char* SerializeInbox(int64_t synced, const PodInbox* items, size_t count, size_t* out_len)
+{
+    if (out_len != nullptr) {
+        *out_len = 0;
+    }
+    Writer writer = MakeWriter(kFileBytes + 1);
+    char head[48] = {};
+    std::snprintf(head, sizeof(head), "{\"synced\":%lld,\"tasks\":[", static_cast<long long>(synced));
+    if (!WriteRaw(&writer, head)) {
+        heap_caps_free(writer.data);
+        return nullptr;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (i != 0 && !WriteRaw(&writer, ",")) {
+            break;
+        }
+        char priority[8] = {};
+        std::snprintf(priority, sizeof(priority), "%d", static_cast<int>(items[i].priority));
+        if (!WriteRaw(&writer, "{\"id\":\"") || !WriteEscaped(&writer, items[i].id) ||
+            !WriteRaw(&writer, "\",\"c\":\"") || !WriteEscaped(&writer, items[i].content) ||
+            !WriteRaw(&writer, "\",\"d\":\"") || !WriteEscaped(&writer, items[i].due) ||
+            !WriteRaw(&writer, "\",\"p\":") || !WriteRaw(&writer, priority) ||
+            !WriteRaw(&writer, "}")) {
+            break;
+        }
+    }
+    if (!writer.ok || !WriteRaw(&writer, "]}")) {
+        heap_caps_free(writer.data);
+        return nullptr;
+    }
+    if (out_len != nullptr) {
+        *out_len = writer.len;
+    }
+    return writer.data;
 }
 
 struct FileIo {
     const char* path = nullptr;
-    std::string payload;
-    std::string loaded;
+    const char* payload = nullptr;
+    size_t payload_len = 0;
+    char* loaded = nullptr;
+    size_t loaded_len = 0;
     bool write = false;
     bool ok = false;
 };
@@ -422,98 +623,128 @@ esp_err_t FileIoOnMounted(const char* mount, void* raw)
     if (mount == nullptr || io == nullptr || io->path == nullptr) {
         return ESP_ERR_INVALID_ARG;
     }
-    const std::string dir = std::string(mount) + "/todoist";
-    if (mkdir(dir.c_str(), 0775) != 0 && errno != EEXIST) {
+    char path[160] = {};
+    if (std::snprintf(path, sizeof(path), "%s/todoist", mount) >= static_cast<int>(sizeof(path))) {
         return ESP_FAIL;
     }
-    const std::string path = dir + "/" + io->path;
+    if (mkdir(path, 0775) != 0 && errno != EEXIST) {
+        return ESP_FAIL;
+    }
+    if (std::snprintf(path, sizeof(path), "%s/todoist/%s", mount, io->path) >=
+        static_cast<int>(sizeof(path))) {
+        return ESP_FAIL;
+    }
     if (io->write) {
-        FILE* file = std::fopen(path.c_str(), "wb");
+        FILE* file = std::fopen(path, "wb");
         if (file == nullptr) {
             return ESP_FAIL;
         }
-        const bool wrote =
-            std::fwrite(io->payload.data(), 1, io->payload.size(), file) == io->payload.size();
+        const size_t n = io->payload != nullptr ? io->payload_len : 0;
+        const bool wrote = n == 0 || std::fwrite(io->payload, 1, n, file) == n;
         std::fclose(file);
         io->ok = wrote;
         return wrote ? ESP_OK : ESP_FAIL;
     }
-    FILE* file = std::fopen(path.c_str(), "rb");
+    FILE* file = std::fopen(path, "rb");
     if (file == nullptr) {
         io->ok = true;
         return ESP_OK;
     }
-    char chunk[256];
-    while (io->loaded.size() < 48 * 1024) {
-        const size_t n = std::fread(chunk, 1, sizeof(chunk), file);
-        if (n == 0) {
-            break;
-        }
-        io->loaded.append(chunk, n);
+    io->loaded = static_cast<char*>(heap_caps_malloc(kFileBytes + 1, kPsramCaps));
+    if (io->loaded == nullptr) {
+        std::fclose(file);
+        return ESP_ERR_NO_MEM;
     }
+    io->loaded_len = std::fread(io->loaded, 1, kFileBytes, file);
+    io->loaded[io->loaded_len] = '\0';
     std::fclose(file);
     io->ok = true;
     return ESP_OK;
 }
 
-bool SaveNamed(const char* name, const std::string& payload)
+bool SaveNamed(const char* name, const char* payload, size_t payload_len)
 {
     FileIo io = {};
     io.path = name;
     io.payload = payload;
+    io.payload_len = payload_len;
     io.write = true;
     (void)storage_service::RunWithMountedFilesystem(FileIoOnMounted, &io);
     return io.ok;
 }
 
-std::string LoadNamed(const char* name)
+char* LoadNamed(const char* name, size_t* out_len)
 {
+    if (out_len != nullptr) {
+        *out_len = 0;
+    }
     FileIo io = {};
     io.path = name;
     (void)storage_service::RunWithMountedFilesystem(FileIoOnMounted, &io);
+    if (out_len != nullptr) {
+        *out_len = io.loaded_len;
+    }
     return io.loaded;
 }
 
-void ParsePending(const std::string& body, std::vector<PendingItem>* out)
+void ParsePending(const char* body, PodPending* out, size_t* count)
 {
-    out->clear();
-    const char* cursor = body.c_str();
-    while (out->size() < kMaxPending && (cursor = std::strchr(cursor, '{')) != nullptr) {
+    if (count != nullptr) {
+        *count = 0;
+    }
+    if (body == nullptr || out == nullptr || count == nullptr) {
+        return;
+    }
+    const char* cursor = body;
+    while (*count < kMaxPending && (cursor = std::strchr(cursor, '{')) != nullptr) {
         const char* end = std::strchr(cursor, '}');
         if (end == nullptr) {
             break;
         }
-        std::string object(cursor, static_cast<size_t>(end - cursor + 1));
-        PendingItem item = {};
-        std::string op;
-        CopyJsonString(FindKey(object.c_str(), "op"), &op, 8);
-        item.close = op == "close";
-        CopyJsonString(FindKey(object.c_str(), "rid"), &item.recording_id, 64);
-        CopyJsonString(FindKey(object.c_str(), "uuid"), &item.request_id, 40);
-        CopyJsonString(FindKey(object.c_str(), "tid"), &item.todoist_id, 64);
-        CopyJsonString(FindKey(object.c_str(), "text"), &item.text, kMaxText);
-        if ((item.close && !item.todoist_id.empty()) ||
-            (!item.close && !item.recording_id.empty() && !item.request_id.empty())) {
-            out->push_back(std::move(item));
+        char object[1200] = {};
+        const size_t n = std::min(sizeof(object) - 1, static_cast<size_t>(end - cursor + 1));
+        std::memcpy(object, cursor, n);
+        PodPending item = {};
+        char op[8] = {};
+        CopyJsonStringCap(FindKey(object, "op"), op, sizeof(op), sizeof(op) - 1);
+        item.close = std::strcmp(op, "close") == 0 ? 1 : 0;
+        CopyJsonStringCap(FindKey(object, "rid"), item.recording_id, sizeof(item.recording_id),
+                          sizeof(item.recording_id) - 1);
+        CopyJsonStringCap(FindKey(object, "uuid"), item.request_id, sizeof(item.request_id),
+                          sizeof(item.request_id) - 1);
+        CopyJsonStringCap(FindKey(object, "tid"), item.todoist_id, sizeof(item.todoist_id),
+                          sizeof(item.todoist_id) - 1);
+        CopyJsonStringCap(FindKey(object, "text"), item.text, sizeof(item.text), kMaxText);
+        const bool keep = (item.close != 0 && item.todoist_id[0] != '\0') ||
+                          (item.close == 0 && item.recording_id[0] != '\0' &&
+                           item.request_id[0] != '\0');
+        if (keep) {
+            out[(*count)++] = item;
         }
         cursor = end + 1;
     }
 }
 
-bool PendingHasRecording(const std::string& recording_id)
+bool PendingHasRecording(const char* recording_id)
 {
-    for (const PendingItem& item : s_pending) {
-        if (!item.close && item.recording_id == recording_id) {
+    if (recording_id == nullptr || s_pending == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < s_pending_count; ++i) {
+        if (s_pending[i].close == 0 && std::strcmp(s_pending[i].recording_id, recording_id) == 0) {
             return true;
         }
     }
     return false;
 }
 
-bool PendingHasClose(const std::string& todoist_id)
+bool PendingHasClose(const char* todoist_id)
 {
-    for (const PendingItem& item : s_pending) {
-        if (item.close && item.todoist_id == todoist_id) {
+    if (todoist_id == nullptr || s_pending == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < s_pending_count; ++i) {
+        if (s_pending[i].close != 0 && std::strcmp(s_pending[i].todoist_id, todoist_id) == 0) {
             return true;
         }
     }
@@ -522,90 +753,124 @@ bool PendingHasClose(const std::string& todoist_id)
 
 void PersistPending()
 {
-    std::string json;
+    char* json = nullptr;
+    size_t len = 0;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         if (!s_disk_loaded.load()) {
             return;
         }
-        json = SerializePending(s_pending);
+        json = SerializePending(&len);
     }
-    (void)SaveNamed("pending.json", json);
+    if (json != nullptr) {
+        (void)SaveNamed("pending.json", json, len);
+        heap_caps_free(json);
+    }
 }
 
 void KickWorker();
 
-std::string EscapePayload(const std::string& text)
+const char* HttpError(const HttpResult& http, char* fallback, size_t fallback_len)
 {
-    std::string clipped = text.size() > kMaxText ? text.substr(0, kMaxText) : text;
-    std::string out;
-    AppendEscaped(&out, clipped);
-    return out;
+    if (http.error[0] != '\0') {
+        return http.error;
+    }
+    if (!CopyJsonStringCap(FindKey(http.body, "error"), fallback, fallback_len, 47)) {
+        fallback[0] = '\0';
+    }
+    return fallback[0] != '\0' ? fallback : "http";
 }
 
-void DrainQueue(const std::string& base, const std::string& key)
+char* QuickPayload(const char* text)
 {
-    std::vector<PendingItem> items;
+    Writer writer = MakeWriter(kMaxText + 32);
+    if (!WriteRaw(&writer, "{\"text\":\"") || !WriteEscaped(&writer, text) ||
+        !WriteRaw(&writer, "\"}")) {
+        heap_caps_free(writer.data);
+        return nullptr;
+    }
+    return writer.data;
+}
+
+void DrainQueue(const char* base, const char* key)
+{
+    PodPending* items = static_cast<PodPending*>(
+        heap_caps_calloc(kMaxPending, sizeof(PodPending), kPsramCaps));
+    PodPending* keep =
+        static_cast<PodPending*>(heap_caps_calloc(kMaxPending, sizeof(PodPending), kPsramCaps));
+    if (items == nullptr || keep == nullptr || base == nullptr) {
+        heap_caps_free(items);
+        heap_caps_free(keep);
+        return;
+    }
+    size_t count = 0;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        items = s_pending;
+        count = s_pending_count;
+        if (s_pending != nullptr && count > 0) {
+            std::memcpy(items, s_pending, count * sizeof(PodPending));
+        }
     }
-    std::vector<PendingItem> keep;
+    size_t keep_count = 0;
     bool stop = false;
-    for (const PendingItem& item : items) {
+    for (size_t i = 0; i < count; ++i) {
+        const PodPending& item = items[i];
         if (stop) {
-            keep.push_back(item);
+            keep[keep_count++] = item;
             continue;
         }
-        if (item.close) {
-            const HttpResult http =
-                HttpRequest(base + "/v1/tasks/" + item.todoist_id + "/close", key, true, "{}", {});
-            const bool gone = JsonBool(http.body.c_str(), "gone");
+        if (item.close != 0) {
+            char url[320] = {};
+            std::snprintf(url, sizeof(url), "%s/v1/tasks/%s/close", base, item.todoist_id);
+            const HttpResult http = HttpRequest(url, key, true, "{}", nullptr);
+            const bool gone = JsonBool(http.body, "gone");
             const bool ok = http.status >= 200 && http.status < 300 &&
-                            (JsonBool(http.body.c_str(), "ok") || gone);
+                            (JsonBool(http.body, "ok") || gone);
             char shown[16] = {};
-            std::snprintf(shown, sizeof(shown), "%.8s", item.todoist_id.c_str());
+            std::snprintf(shown, sizeof(shown), "%.8s", item.todoist_id);
             if (ok) {
                 ESP_LOGI(kTag, "Todoist close ok id=%s http=%d bytes=%u gone=%d", shown,
                          http.status, static_cast<unsigned>(http.bytes), gone ? 1 : 0);
             } else {
-                const std::string error = http.error.empty() ? JsonError(http.body) : http.error;
+                char fallback[48] = {};
+                const char* error = HttpError(http, fallback, sizeof(fallback));
                 ESP_LOGW(kTag, "Todoist close fail id=%s http=%d bytes=%u error=%s", shown,
-                         http.status, static_cast<unsigned>(http.bytes),
-                         error.empty() ? "http" : error.c_str());
+                         http.status, static_cast<unsigned>(http.bytes), error);
                 {
                     std::lock_guard<std::mutex> lock(s_mutex);
-                    s_last_error = error.empty() ? "close_failed" : error;
+                    SetPsramString(&s_last_error, error);
                 }
-                keep.push_back(item);
+                keep[keep_count++] = item;
                 if (http.status == 0 || http.status == 401) {
                     stop = true;
                 }
             }
             continue;
         }
-        const std::string payload = std::string("{\"text\":\"") + EscapePayload(item.text) + "\"}";
-        const HttpResult http =
-            HttpRequest(base + "/v1/tasks/quick", key, true, payload, item.request_id);
-        std::string created;
-        CopyJsonString(FindKey(http.body.c_str(), "id"), &created, 64);
+        char* payload = QuickPayload(item.text);
+        char url[320] = {};
+        std::snprintf(url, sizeof(url), "%s/v1/tasks/quick", base);
+        const HttpResult http = HttpRequest(url, key, true, payload, item.request_id);
+        heap_caps_free(payload);
+        char created[48] = {};
+        CopyJsonStringCap(FindKey(http.body, "id"), created, sizeof(created), sizeof(created) - 1);
         char preview[40] = {};
         TruncateText(item.text, preview, sizeof(preview));
-        if (http.status >= 200 && http.status < 300 && !created.empty()) {
+        if (http.status >= 200 && http.status < 300 && created[0] != '\0') {
             (void)recording_archive_service::SetRecordingTodoistLink(item.recording_id,
                                                                      item.request_id, created);
             ESP_LOGI(kTag, "Todoist send ok http=%d bytes=%u id=%.8s text=\"%s\"", http.status,
-                     static_cast<unsigned>(http.bytes), created.c_str(), preview);
+                     static_cast<unsigned>(http.bytes), created, preview);
         } else {
-            const std::string error = http.error.empty() ? JsonError(http.body) : http.error;
+            char fallback[48] = {};
+            const char* error = HttpError(http, fallback, sizeof(fallback));
             ESP_LOGW(kTag, "Todoist send fail http=%d bytes=%u error=%s text=\"%s\"", http.status,
-                     static_cast<unsigned>(http.bytes), error.empty() ? "http" : error.c_str(),
-                     preview);
+                     static_cast<unsigned>(http.bytes), error, preview);
             {
                 std::lock_guard<std::mutex> lock(s_mutex);
-                s_last_error = error.empty() ? "send_failed" : error;
+                SetPsramString(&s_last_error, error);
             }
-            keep.push_back(item);
+            keep[keep_count++] = item;
             if (http.status == 0 || http.status == 401) {
                 stop = true;
             }
@@ -613,60 +878,99 @@ void DrainQueue(const std::string& base, const std::string& key)
     }
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        s_pending = std::move(keep);
+        if (s_pending != nullptr) {
+            std::memcpy(s_pending, keep, keep_count * sizeof(PodPending));
+            s_pending_count = keep_count;
+        }
     }
+    heap_caps_free(items);
+    heap_caps_free(keep);
     PersistPending();
 }
 
-void RefreshInbox(const std::string& base, const std::string& key, bool from_test, Event* event)
+void RefreshInbox(const char* base, const char* key, bool from_test, Event* event)
 {
-    const HttpResult http = HttpRequest(base + "/v1/inbox?limit=30", key, false, {}, {});
-    std::vector<InboxItem> tasks;
-    ParseInboxTasks(http.body, &tasks);
-    const bool ok = http.status >= 200 && http.status < 300 && JsonError(http.body).empty() &&
-                    http.body.find("\"tasks\"") != std::string::npos;
+    char url[320] = {};
+    std::snprintf(url, sizeof(url), "%s/v1/inbox?limit=30", base != nullptr ? base : "");
+    const HttpResult http = HttpRequest(url, key, false, nullptr, nullptr);
+    PodInbox* tasks =
+        static_cast<PodInbox*>(heap_caps_calloc(kMaxInbox, sizeof(PodInbox), kPsramCaps));
+    size_t task_count = 0;
+    if (tasks != nullptr) {
+        ParseInboxTasks(http.body, tasks, &task_count);
+    }
+    char fallback[48] = {};
+    const bool has_error = http.error[0] != '\0' ||
+                           (http.body != nullptr && FindKey(http.body, "error") != nullptr &&
+                            CopyJsonStringCap(FindKey(http.body, "error"), fallback, sizeof(fallback),
+                                              47));
+    const bool ok = tasks != nullptr && http.status >= 200 && http.status < 300 && !has_error &&
+                    http.body != nullptr && std::strstr(http.body, "\"tasks\"") != nullptr;
     if (!ok) {
-        const std::string error = http.error.empty() ? JsonError(http.body) : http.error;
+        const char* error = HttpError(http, fallback, sizeof(fallback));
         ESP_LOGW(kTag, "Todoist sync fail http=%d bytes=%u error=%s", http.status,
-                 static_cast<unsigned>(http.bytes), error.empty() ? "http" : error.c_str());
+                 static_cast<unsigned>(http.bytes), error);
         std::lock_guard<std::mutex> lock(s_mutex);
-        s_last_error = error.empty() ? "sync_failed" : error;
-        if (from_test) {
-            event->message = "Todoist: " + s_last_error;
+        SetPsramString(&s_last_error, error);
+        if (from_test && event != nullptr) {
+            event->message = std::string("Todoist: ") + (s_last_error != nullptr ? s_last_error : error);
         }
+        heap_caps_free(tasks);
         return;
     }
     const int64_t now = static_cast<int64_t>(time(nullptr));
-    (void)SaveNamed("inbox.json", SerializeInbox(now, tasks));
+    size_t json_len = 0;
+    char* json = SerializeInbox(now, tasks, task_count, &json_len);
+    if (json != nullptr) {
+        (void)SaveNamed("inbox.json", json, json_len);
+        heap_caps_free(json);
+    }
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        s_inbox = tasks;
+        if (EnsureSlabsLocked()) {
+            std::memcpy(s_inbox, tasks, task_count * sizeof(PodInbox));
+            s_inbox_count = task_count;
+        }
         s_last_sync_unix = now;
         s_last_refresh_us = esp_timer_get_time();
-        s_last_error.clear();
+        SetPsramString(&s_last_error, nullptr);
     }
     ESP_LOGI(kTag, "Todoist sync ok http=%d bytes=%u tasks=%u", http.status,
-             static_cast<unsigned>(http.bytes), static_cast<unsigned>(tasks.size()));
-    event->inbox_changed = true;
-    if (from_test) {
-        event->message = "Todoist ok: " + std::to_string(tasks.size());
+             static_cast<unsigned>(http.bytes), static_cast<unsigned>(task_count));
+    heap_caps_free(tasks);
+    if (event != nullptr) {
+        event->inbox_changed = true;
+        if (from_test) {
+            event->message = "Todoist ok: " + std::to_string(task_count);
+        }
     }
 }
 
 void Worker(void*)
 {
+    LogHeap("worker start");
     for (;;) {
         const uint8_t jobs = s_jobs.exchange(0);
         if (jobs == 0) {
             break;
         }
-        std::string url;
-        std::string key;
+        if (PortalBlocks()) {
+            s_jobs.fetch_or(jobs);
+            ESP_LOGI(kTag, "Todoist deferred portal jobs=0x%x", jobs);
+            LogHeap("deferred portal");
+            break;
+        }
+        char url[256] = {};
+        char key[128] = {};
         bool enabled = false;
         {
             std::lock_guard<std::mutex> lock(s_mutex);
-            url = s_url;
-            key = s_key;
+            if (s_url != nullptr) {
+                std::snprintf(url, sizeof(url), "%s", s_url);
+            }
+            if (s_key != nullptr) {
+                std::snprintf(key, sizeof(key), "%s", s_key);
+            }
             enabled = EnabledLocked();
         }
         Event event = {};
@@ -680,16 +984,18 @@ void Worker(void*)
             continue;
         }
         if ((jobs & kJobTest) != 0) {
-            const HttpResult health = HttpRequest(url + "/v1/health", {}, false, {}, {});
-            const bool health_ok = health.status >= 200 && health.status < 300 &&
-                                   JsonBool(health.body.c_str(), "ok");
+            char health_url[320] = {};
+            std::snprintf(health_url, sizeof(health_url), "%s/v1/health", url);
+            const HttpResult health = HttpRequest(health_url, nullptr, false, nullptr, nullptr);
+            const bool health_ok =
+                health.status >= 200 && health.status < 300 && JsonBool(health.body, "ok");
             ESP_LOGI(kTag, "Todoist health http=%d bytes=%u ok=%d", health.status,
                      static_cast<unsigned>(health.bytes), health_ok ? 1 : 0);
             event.test_finished = true;
             if (!health_ok) {
                 event.message = "Todoist: health failed";
                 std::lock_guard<std::mutex> lock(s_mutex);
-                s_last_error = "health_failed";
+                SetPsramString(&s_last_error, "health_failed");
             } else {
                 RefreshInbox(url, key, true, &event);
             }
@@ -704,8 +1010,9 @@ void Worker(void*)
             Notify(event);
         }
     }
+    LogHeap("worker end");
     s_worker.store(false);
-    if (s_jobs.load() != 0) {
+    if (s_jobs.load() != 0 && !PortalBlocks()) {
         KickWorker();
     }
     vTaskDeleteWithCaps(nullptr);
@@ -713,6 +1020,11 @@ void Worker(void*)
 
 void KickWorker()
 {
+    if (PortalBlocks()) {
+        ESP_LOGI(kTag, "Todoist deferred portal");
+        LogHeap("deferred portal");
+        return;
+    }
     bool expected = false;
     if (!s_worker.compare_exchange_strong(expected, true)) {
         return;
@@ -740,46 +1052,65 @@ void RequestJobs(uint8_t jobs)
 void LoadDiskTask(void*)
 {
     ESP_LOGI(kTag, "Todoist disk load start");
-    const std::string pending_body = LoadNamed("pending.json");
-    const std::string inbox_body = LoadNamed("inbox.json");
-    std::vector<PendingItem> disk_pending;
-    std::vector<InboxItem> disk_inbox;
-    ParsePending(pending_body, &disk_pending);
-    if (!inbox_body.empty()) {
-        ParseInboxTasks(inbox_body, &disk_inbox);
+    LogHeap("disk load start");
+    size_t pending_len = 0;
+    size_t inbox_len = 0;
+    char* pending_body = LoadNamed("pending.json", &pending_len);
+    char* inbox_body = LoadNamed("inbox.json", &inbox_len);
+    PodPending* disk_pending = static_cast<PodPending*>(
+        heap_caps_calloc(kMaxPending, sizeof(PodPending), kPsramCaps));
+    PodInbox* disk_inbox =
+        static_cast<PodInbox*>(heap_caps_calloc(kMaxInbox, sizeof(PodInbox), kPsramCaps));
+    size_t disk_pending_n = 0;
+    size_t disk_inbox_n = 0;
+    if (disk_pending != nullptr) {
+        ParsePending(pending_body, disk_pending, &disk_pending_n);
+    }
+    if (disk_inbox != nullptr && inbox_body != nullptr && inbox_body[0] != '\0') {
+        ParseInboxTasks(inbox_body, disk_inbox, &disk_inbox_n);
     }
     int64_t synced = 0;
-    const char* synced_field = FindKey(inbox_body.c_str(), "synced");
+    const char* synced_field = FindKey(inbox_body, "synced");
     if (synced_field != nullptr) {
         synced = std::atoll(synced_field);
     }
+    heap_caps_free(pending_body);
+    heap_caps_free(inbox_body);
     bool kick = false;
     bool persist = false;
     unsigned pending_n = 0;
     unsigned inbox_n = 0;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        persist = !s_pending.empty();
-        for (PendingItem& item : disk_pending) {
-            const bool exists = item.close ? PendingHasClose(item.todoist_id)
-                                           : PendingHasRecording(item.recording_id);
-            if (!exists && s_pending.size() < kMaxPending) {
-                s_pending.push_back(std::move(item));
+        const bool slabs = EnsureSlabsLocked();
+        persist = slabs && s_pending_count > 0;
+        if (slabs && disk_pending != nullptr) {
+            for (size_t i = 0; i < disk_pending_n && s_pending_count < kMaxPending; ++i) {
+                const PodPending& item = disk_pending[i];
+                const bool exists = item.close != 0 ? PendingHasClose(item.todoist_id)
+                                                    : PendingHasRecording(item.recording_id);
+                if (!exists) {
+                    s_pending[s_pending_count++] = item;
+                }
             }
         }
-        if (s_inbox.empty() && !disk_inbox.empty()) {
-            s_inbox = std::move(disk_inbox);
+        if (slabs && s_inbox_count == 0 && disk_inbox_n > 0) {
+            std::memcpy(s_inbox, disk_inbox, disk_inbox_n * sizeof(PodInbox));
+            s_inbox_count = disk_inbox_n;
             s_last_sync_unix = synced;
         }
         s_disk_loaded.store(true);
-        pending_n = static_cast<unsigned>(s_pending.size());
-        inbox_n = static_cast<unsigned>(s_inbox.size());
-        kick = !s_pending.empty() && s_network_up;
+        pending_n = static_cast<unsigned>(s_pending_count);
+        inbox_n = static_cast<unsigned>(s_inbox_count);
+        kick = s_pending_count > 0 && s_network_up;
     }
+    heap_caps_free(disk_pending);
+    heap_caps_free(disk_inbox);
     if (persist) {
         PersistPending();
     }
     ESP_LOGI(kTag, "Todoist disk load end pending=%u inbox=%u", pending_n, inbox_n);
+    LogHeap("disk load end");
     if (kick) {
         RequestJobs(kJobDrain);
     }
@@ -813,8 +1144,10 @@ void Init()
     }
     nvs_handle_t handle = 0;
     if (nvs_open(kNvsNamespace, NVS_READONLY, &handle) == ESP_OK) {
-        s_url = Trim(ReadNvsString(handle, kNvsUrl));
-        s_key = ReadNvsString(handle, kNvsKey);
+        const std::string url = Trim(ReadNvsString(handle, kNvsUrl));
+        const std::string key = ReadNvsString(handle, kNvsKey);
+        SetPsramString(&s_url, url.c_str());
+        SetPsramString(&s_key, key.c_str());
         uint8_t enabled = 0;
         if (nvs_get_u8(handle, kNvsEnabled, &enabled) == ESP_OK) {
             s_enabled_flag = enabled != 0;
@@ -823,7 +1156,8 @@ void Init()
     }
     s_initialized = true;
     ESP_LOGI(kTag, "Todoist init end enabled=%d url=%d key=%d disk=deferred",
-             EnabledLocked() ? 1 : 0, s_url.empty() ? 0 : 1, s_key.empty() ? 0 : 1);
+             EnabledLocked() ? 1 : 0, s_url != nullptr ? 1 : 0, s_key != nullptr ? 1 : 0);
+    LogHeap("init end");
 }
 
 void SetEventHandler(EventHandler handler, void* context)
@@ -839,10 +1173,22 @@ void SetNetworkUp(bool connected)
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         s_network_up = connected;
-        kick = connected && EnabledLocked() && !s_pending.empty();
+        kick = connected && EnabledLocked() && s_pending_count > 0;
     }
     if (kick) {
         RequestJobs(kJobDrain);
+    }
+}
+
+void SetPortalActive(bool active)
+{
+    const bool was = s_portal.exchange(active);
+    if (was && !active && s_jobs.load() != 0) {
+        ESP_LOGI(kTag, "Todoist portal down, resuming sync");
+        KickWorker();
+    } else if (active) {
+        ESP_LOGI(kTag, "Todoist portal up, sync held");
+        LogHeap("portal up");
     }
 }
 
@@ -851,11 +1197,14 @@ Settings GetSettings()
     std::lock_guard<std::mutex> lock(s_mutex);
     Settings settings = {};
     settings.enabled = EnabledLocked();
-    settings.has_url = !s_url.empty();
-    settings.has_key = !s_key.empty();
-    settings.url = s_url;
-    if (s_key.size() >= 4) {
-        settings.key_last4 = s_key.substr(s_key.size() - 4);
+    settings.has_url = s_url != nullptr;
+    settings.has_key = s_key != nullptr;
+    settings.url = s_url != nullptr ? s_url : "";
+    if (s_key != nullptr) {
+        const size_t key_len = std::strlen(s_key);
+        if (key_len >= 4) {
+            settings.key_last4 = s_key + (key_len - 4);
+        }
     }
     return settings;
 }
@@ -866,8 +1215,8 @@ Status GetStatus()
     Status status = {};
     status.enabled = EnabledLocked();
     status.last_sync_unix = s_last_sync_unix;
-    status.pending = static_cast<int>(s_pending.size());
-    status.last_error = s_last_error;
+    status.pending = static_cast<int>(s_pending_count);
+    status.last_error = s_last_error != nullptr ? s_last_error : "";
     return status;
 }
 
@@ -891,12 +1240,18 @@ InboxView CopyInbox()
 {
     std::lock_guard<std::mutex> lock(s_mutex);
     InboxView view = {};
-    view.have_cache = s_last_sync_unix != 0 || !s_inbox.empty();
+    view.have_cache = s_last_sync_unix != 0 || s_inbox_count > 0;
     view.synced_unix = s_last_sync_unix;
-    for (const InboxItem& item : s_inbox) {
-        if (!PendingHasClose(item.id)) {
-            view.tasks.push_back(item);
+    for (size_t i = 0; i < s_inbox_count; ++i) {
+        if (PendingHasClose(s_inbox[i].id)) {
+            continue;
         }
+        InboxItem item = {};
+        item.id = s_inbox[i].id;
+        item.content = s_inbox[i].content;
+        item.due = s_inbox[i].due;
+        item.priority = s_inbox[i].priority;
+        view.tasks.push_back(std::move(item));
     }
     return view;
 }
@@ -910,13 +1265,13 @@ DueCounts CountDue(const char* today)
         counts.have_cache = false;
         return counts;
     }
-    for (const InboxItem& item : s_inbox) {
-        if (PendingHasClose(item.id) || item.due.empty()) {
+    for (size_t i = 0; i < s_inbox_count; ++i) {
+        if (PendingHasClose(s_inbox[i].id) || s_inbox[i].due[0] == '\0') {
             continue;
         }
-        if (item.due == today) {
+        if (std::strcmp(s_inbox[i].due, today) == 0) {
             counts.due_today++;
-        } else if (item.due < today) {
+        } else if (std::strcmp(s_inbox[i].due, today) < 0) {
             counts.overdue++;
         }
     }
@@ -926,7 +1281,7 @@ DueCounts CountDue(const char* today)
 bool IsClosePending(const std::string& todoist_id)
 {
     std::lock_guard<std::mutex> lock(s_mutex);
-    return PendingHasClose(todoist_id);
+    return PendingHasClose(todoist_id.c_str());
 }
 
 esp_err_t ApplySettings(const std::string* url, const std::string* key, const bool* enabled,
@@ -940,18 +1295,19 @@ esp_err_t ApplySettings(const std::string* url, const std::string* key, const bo
     }
     esp_err_t err = ESP_OK;
     if (url != nullptr) {
-        s_url = Trim(*url);
-        err = nvs_set_str(handle, kNvsUrl, s_url.c_str());
+        const std::string trimmed = Trim(*url);
+        SetPsramString(&s_url, trimmed.c_str());
+        err = nvs_set_str(handle, kNvsUrl, s_url != nullptr ? s_url : "");
     }
     if (err == ESP_OK && clear_key) {
-        s_key.clear();
+        SetPsramString(&s_key, nullptr);
         err = nvs_erase_key(handle, kNvsKey);
         if (err == ESP_ERR_NVS_NOT_FOUND) {
             err = ESP_OK;
         }
     } else if (err == ESP_OK && key != nullptr && !key->empty()) {
-        s_key = *key;
-        err = nvs_set_str(handle, kNvsKey, s_key.c_str());
+        SetPsramString(&s_key, key->c_str());
+        err = nvs_set_str(handle, kNvsKey, s_key != nullptr ? s_key : "");
     }
     if (err == ESP_OK && enabled != nullptr) {
         s_enabled_flag = *enabled;
@@ -962,7 +1318,7 @@ esp_err_t ApplySettings(const std::string* url, const std::string* key, const bo
     }
     nvs_close(handle);
     ESP_LOGI(kTag, "Todoist settings stored enabled=%d url=%d key=%d", EnabledLocked() ? 1 : 0,
-             s_url.empty() ? 0 : 1, s_key.empty() ? 0 : 1);
+             s_url != nullptr ? 1 : 0, s_key != nullptr ? 1 : 0);
     return err;
 }
 
@@ -1018,12 +1374,15 @@ void OnTranscriptSaved(const std::string& recording_id, const std::string& trans
     bool queued = false;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        if (!PendingHasRecording(recording_id) && s_pending.size() < kMaxPending) {
-            PendingItem item = {};
-            item.recording_id = recording_id;
-            item.request_id = request_id;
-            item.text = transcript.size() > kMaxText ? transcript.substr(0, kMaxText) : transcript;
-            s_pending.push_back(std::move(item));
+        if (EnsureSlabsLocked() && !PendingHasRecording(recording_id.c_str()) &&
+            s_pending_count < kMaxPending) {
+            PodPending item = {};
+            std::snprintf(item.recording_id, sizeof(item.recording_id), "%s", recording_id.c_str());
+            std::snprintf(item.request_id, sizeof(item.request_id), "%s", request_id.c_str());
+            const size_t n = std::min(transcript.size(), kMaxText);
+            std::memcpy(item.text, transcript.data(), n);
+            item.text[n] = '\0';
+            s_pending[s_pending_count++] = item;
             queued = true;
         }
     }
@@ -1031,7 +1390,7 @@ void OnTranscriptSaved(const std::string& recording_id, const std::string& trans
         PersistPending();
     }
     char preview[40] = {};
-    TruncateText(transcript, preview, sizeof(preview));
+    TruncateText(transcript.c_str(), preview, sizeof(preview));
     ESP_LOGI(kTag, "Todoist send queued=%d text=\"%s\"", queued ? 1 : 0, preview);
     if (queued) {
         RequestJobs(kJobDrain);
@@ -1049,11 +1408,12 @@ void EnqueueClose(const std::string& todoist_id)
         if (!EnabledLocked()) {
             return;
         }
-        if (!PendingHasClose(todoist_id) && s_pending.size() < kMaxPending) {
-            PendingItem item = {};
-            item.close = true;
-            item.todoist_id = todoist_id;
-            s_pending.push_back(std::move(item));
+        if (EnsureSlabsLocked() && !PendingHasClose(todoist_id.c_str()) &&
+            s_pending_count < kMaxPending) {
+            PodPending item = {};
+            item.close = 1;
+            std::snprintf(item.todoist_id, sizeof(item.todoist_id), "%s", todoist_id.c_str());
+            s_pending[s_pending_count++] = item;
             queued = true;
         }
     }
