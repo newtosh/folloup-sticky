@@ -11,12 +11,15 @@ namespace {
 
 constexpr int kMargin = design::spacing::k16;
 constexpr int kContentTopGap = design::spacing::k32;
-constexpr int kWelcomeMiddleGap = design::spacing::k48;
-constexpr int kMiddleMenuGap = design::spacing::k8;
 constexpr auto kProgressLabelRole = design::TypographyRole::kLabelSmallBlack;
+// Pinned so the today line and the tracker cannot move each other.
+// Today slot is y 106 (status 44 + gap 32 + date 28 + gap 2), two lines of 57.
+// Menu follows that slot plus the 48 px welcome gap. Tracker sits above the footer.
+constexpr int kMenuOriginY = 268;
+constexpr int kTrackerOriginY = 670;
 
 constexpr std::array<const char*, kDashboardMenuItemCount> kMenuLabels = {
-    "Follow up", "Summarize", "Vibe check", "Notes", "Todos",
+    "Notes", "Todos", "Follow up", "Summarize",
 };
 
 int PageWidth(int portrait_width)
@@ -28,13 +31,7 @@ WelcomeMessageStyle WelcomeStyle(int width)
 {
     WelcomeMessageStyle style = {};
     style.title_max_width = width;
-    return style;
-}
-
-CompletionBannerStyle BannerStyle(int width)
-{
-    CompletionBannerStyle style = {};
-    style.width = width;
+    style.max_title_lines = 2;
     return style;
 }
 
@@ -64,9 +61,7 @@ MenuContainerStyle MenuStyle(int width)
 
 struct Layout {
     UiRect welcome = {};
-    bool shows_banner = false;
-    UiRect middle = {};
-    int menu_y = 0;
+    int menu_y = kMenuOriginY;
 };
 
 Layout BuildLayout(int portrait_width, int portrait_height, const DashboardPageState& state)
@@ -78,16 +73,7 @@ Layout BuildLayout(int portrait_width, int portrait_height, const DashboardPageS
     Layout layout = {};
     layout.welcome =
         WelcomeMessageBounds(kMargin, content_top, state.welcome_message, WelcomeStyle(page_width));
-    const int middle_y = layout.welcome.bottom() + kWelcomeMiddleGap;
-    layout.shows_banner = state.shows_completion_banner;
-    if (layout.shows_banner) {
-        layout.middle = CompletionBannerBounds(kMargin, middle_y, state.completion_banner,
-                                               BannerStyle(page_width));
-    } else {
-        layout.middle =
-            ProgressBarBounds(kMargin, middle_y, state.current_progress, ProgressStyle(page_width));
-    }
-    layout.menu_y = layout.middle.bottom() + kMiddleMenuGap;
+    layout.menu_y = kMenuOriginY;
     return layout;
 }
 
@@ -95,11 +81,11 @@ bool MenuItemShowsBadge(const DashboardPageMenuState& menu, int index)
 {
     switch (index) {
         case 0:
-            return menu.shows_follow_up_badge;
-        case 3:
             return menu.shows_notes_badge;
-        case 4:
+        case 1:
             return menu.shows_todos_badge;
+        case 2:
+            return menu.shows_follow_up_badge;
         default:
             return false;
     }
@@ -109,11 +95,11 @@ BadgeState MenuItemBadge(const DashboardPageMenuState& menu, int index)
 {
     switch (index) {
         case 0:
-            return {menu.follow_up_badge_text, false};
-        case 3:
             return {menu.notes_badge_text, false};
-        case 4:
+        case 1:
             return {menu.todos_badge_text, false};
+        case 2:
+            return {menu.follow_up_badge_text, false};
         default:
             return {};
     }
@@ -190,15 +176,8 @@ void DrawDashboardPage(uint8_t* framebuffer,
                        layout.welcome.x, layout.welcome.y, state.welcome_message,
                        WelcomeStyle(page_width));
 
-    if (layout.shows_banner) {
-        DrawCompletionBanner(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
-                             layout.middle.x, layout.middle.y, state.completion_banner,
-                             BannerStyle(page_width));
-    } else {
-        DrawProgressBar(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
-                        layout.middle.x, layout.middle.y, state.current_progress,
-                        ProgressStyle(page_width));
-    }
+    DrawProgressBar(framebuffer, raw_width, raw_height, portrait_width, portrait_height, kMargin,
+                    kTrackerOriginY, state.current_progress, ProgressStyle(page_width));
 
     for (int index = 0; index < kDashboardMenuItemCount; ++index) {
         const UiRect bounds = MenuContainerItemBounds(kMargin, layout.menu_y, MenuState(state),

@@ -32,9 +32,9 @@ A Gemini API key from [Google AI Studio](https://aistudio.google.com/) is requir
 
 Recordings, transcripts, and summaries are stored locally on the device's SD card. Your thoughts stay with you, on your own storage.
 
-### 4. Vibe-Check Your Ideas
+### 4. Keep Ideas with Your Notes
 
-Ideas don't all age well. Review each one and decide whether it's still a vibe worth keeping — or something to trash so you can move on with a clear head.
+An idea is a recording you can find again on the Notes page, next to your other notes.
 
 ### 5. Follow Up on Tasks and Notes
 
@@ -48,7 +48,7 @@ Pin your follow-ups to the ePaper display as sticky notes. Because the screen is
 
 | Application | Description |
 | --- | --- |
-| Idea | Capture a spark by voice and revisit it later with a vibe check |
+| Idea | Capture a spark by voice and find it later on the Notes page |
 | To-do | Record a task hands-free and follow up until it's done |
 | Note | Keep a quick thought or reminder, transcribed and summarized |
 | Follow-up | Flag the items that matter so they stay top of mind |
@@ -97,4 +97,4 @@ Recording is exclusive to BOOT, so no other control can start or stop a capture 
 
 The value of Followup is a quiet, always-visible place to catch your thoughts and keep the important ones in front of you. Instead of losing an idea to a forgotten note app or burying a task in a notification stream, you speak it in the moment, let Gemini turn it into clean text and a summary, and keep everything private on your SD card.
 
-Ideas get a vibe check so you only carry forward what still matters. Tasks and notes become follow-ups so you stay on track. And the ones you care about most sit on the ePaper as stickies — a steady, low-interruption reminder of what's next.
+Ideas sit with your notes. Tasks and notes become follow-ups so you stay on track. And the ones you care about most sit on the ePaper as stickies — a steady, low-interruption reminder of what's next.

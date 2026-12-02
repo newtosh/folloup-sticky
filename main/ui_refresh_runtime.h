@@ -15,7 +15,6 @@ enum class SurfaceKey {
     kWifiPage,
     kTimePage,
     kDashboardPage,
-    kVibeCheckPage,
     kSummarizePage,
     kNotesPage,
     kTodosPage,

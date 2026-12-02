@@ -27,7 +27,7 @@ struct PendingSurface {
     bool pending = false;
 };
 
-constexpr size_t kSurfaceCount = 15;
+constexpr size_t kSurfaceCount = 14;
 
 std::mutex s_mutex;
 std::array<PendingSurface, kSurfaceCount> s_pending = {};
@@ -53,20 +53,18 @@ size_t SurfaceIndex(SurfaceKey key)
             return 6;
         case SurfaceKey::kDashboardPage:
             return 7;
-        case SurfaceKey::kVibeCheckPage:
-            return 8;
         case SurfaceKey::kSummarizePage:
-            return 9;
+            return 8;
         case SurfaceKey::kNotesPage:
-            return 10;
+            return 9;
         case SurfaceKey::kTodosPage:
-            return 11;
+            return 10;
         case SurfaceKey::kFollowUpPage:
-            return 12;
+            return 11;
         case SurfaceKey::kDetailsPage:
-            return 13;
+            return 12;
         case SurfaceKey::kOnboardingPage:
-            return 14;
+            return 13;
         default:
             return 0;
     }
@@ -91,8 +89,6 @@ const char* SurfaceName(SurfaceKey key)
             return "time_page";
         case SurfaceKey::kDashboardPage:
             return "dashboard_page";
-        case SurfaceKey::kVibeCheckPage:
-            return "vibe_check_page";
         case SurfaceKey::kSummarizePage:
             return "summarize_page";
         case SurfaceKey::kNotesPage:
@@ -130,18 +126,16 @@ const char* SurfaceNameForIndex(size_t index)
         case 7:
             return "dashboard_page";
         case 8:
-            return "vibe_check_page";
-        case 9:
             return "summarize_page";
-        case 10:
+        case 9:
             return "notes_page";
-        case 11:
+        case 10:
             return "todos_page";
-        case 12:
+        case 11:
             return "follow_up_page";
-        case 13:
+        case 12:
             return "details_page";
-        case 14:
+        case 13:
             return "onboarding_page";
         default:
             return "unknown";

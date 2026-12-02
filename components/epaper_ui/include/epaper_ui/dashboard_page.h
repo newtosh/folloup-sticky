@@ -13,16 +13,15 @@
 
 namespace epaper_ui {
 
-// The dashboard's main menu has five fixed items; Follow up / Notes / Todos can show a badge.
-inline constexpr int kDashboardMenuItemCount = 5;
+// Notes, Todos, Follow up, Summarize. Notes / Todos / Follow up can show a badge.
+inline constexpr int kDashboardMenuItemCount = 4;
 
 // Fixed slot order of the dashboard menu (must match kMenuLabels in dashboard_page.cpp).
 enum class DashboardMenuItem : int {
-    kFollowUp = 0,
-    kSummarize,
-    kVibeCheck,
-    kNotes,
+    kNotes = 0,
     kTodos,
+    kFollowUp,
+    kSummarize,
 };
 
 struct DashboardPageMenuState {
