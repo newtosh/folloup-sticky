@@ -39,6 +39,9 @@
 #include "waveshare_board_config.h"
 
 namespace display_service {
+
+ExtraOverlayDraw s_extra_overlay_draw = nullptr;
+
 namespace {
 
 constexpr const char* kTag = "DisplayService";
@@ -329,6 +332,10 @@ void DrawCurrentOverlays(uint8_t* framebuffer, const RenderSnapshot& snapshot)
                               kPortraitHeight,
                               snapshot.sticky_note,
                               {});
+    if (s_extra_overlay_draw != nullptr) {
+        s_extra_overlay_draw(framebuffer, WAVESHARE_EPD_WIDTH, WAVESHARE_EPD_HEIGHT,
+                             kPortraitWidth, kPortraitHeight);
+    }
 }
 
 void CaptureUnderlaySnapshot(const uint8_t* framebuffer)
@@ -1171,6 +1178,11 @@ esp_err_t StartDisplayTask()
 }
 
 }  // namespace
+
+void SetExtraOverlayDraw(ExtraOverlayDraw draw)
+{
+    s_extra_overlay_draw = draw;
+}
 
 RefreshMode MergeRefreshMode(RefreshMode lhs, RefreshMode rhs)
 {

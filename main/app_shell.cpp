@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "action_wheel_runtime.h"
 #include "button_input_runtime.h"
 #include "cJSON.h"
 #include "epaper_ui/power_screen.h"
@@ -1189,6 +1190,7 @@ void RegisterWifiBackendRoutes(httpd_handle_t server, void*)
     timezone_service::RegisterPortalRoutes(server);
     gemini_service::RegisterPortalRoutes(server);
     todoist_service::RegisterPortalRoutes(server);
+    action_wheel_runtime::RegisterPortalRoutes(server);
     log_capture::RegisterPortalRoutes(server);
 }
 
@@ -1359,8 +1361,7 @@ const char* FunctionDoubleClickBackSkipReason(bool allow_sticky_overlay)
 bool IsBackDoubleClick(const button_service::ButtonEventInfo& event)
 {
     return event.event == button_service::ButtonEvent::kDoubleClick &&
-           (event.button == button_service::ButtonId::kAction ||
-            event.button == button_service::ButtonId::kFunction);
+           event.button == button_service::ButtonId::kAction;
 }
 
 const char* BackGestureLabel(button_service::ButtonId button)
@@ -1422,11 +1423,82 @@ bool HandleDoubleClickBack(const button_service::ButtonEventInfo& event)
     return true;
 }
 
+void JumpFromWheel(action_wheel_runtime::Slot slot)
+{
+    using Slot = action_wheel_runtime::Slot;
+    switch (slot) {
+        case Slot::kRecord:
+            break;
+        case Slot::kTodos:
+        case Slot::kTodoist:
+            (void)ShowTodosScreen(display_service::RefreshMode::kFull);
+            return;
+        case Slot::kSummarize:
+            (void)ShowSummarizeScreen(display_service::RefreshMode::kFull);
+            return;
+        case Slot::kSettings:
+            (void)ShowSettingsScreen(display_service::RefreshMode::kFull);
+            return;
+        case Slot::kHome:
+            (void)ShowHomeScreen(display_service::RefreshMode::kFull);
+            return;
+        case Slot::kNotes:
+            (void)ShowNotesScreen(display_service::RefreshMode::kFull);
+            return;
+        case Slot::kFollowUp:
+            (void)ShowFollowUpScreen(display_service::RefreshMode::kFull);
+            return;
+        case Slot::kSticky:
+            ShowFollowUpStickyNotes();
+            return;
+    }
+}
+
+void StartRecordingFromWheel()
+{
+    const recording_session_service::Context context = {
+        .lock_screen_active = lock_screen_runtime::IsActive(),
+        .overlay_visible = overlay_runtime::IsInputCaptured(),
+    };
+    if (recording_session_service::HandlePowerPressDown(context)) {
+        (void)recording_session_service::HandlePowerLongPressStart(context);
+    }
+}
+
 void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
 {
     ESP_LOGI(kTag, "Button intent: button=%s event=%s pressed_ms=%lu",
              ButtonIdName(event.button), ButtonEventName(event.event),
              static_cast<unsigned long>(event.pressed_ms));
+
+    const action_wheel_runtime::ButtonEffect wheel = action_wheel_runtime::HandleButton(event);
+    switch (wheel.kind) {
+        case action_wheel_runtime::ButtonKind::kPass:
+            break;
+        case action_wheel_runtime::ButtonKind::kEat:
+            device_sleep_runtime::NotifyUserActivity();
+            return;
+        case action_wheel_runtime::ButtonKind::kOpen:
+            device_sleep_runtime::NotifyUserActivity();
+            PlayFeedback(feedback_service::FeedbackEvent::kButtonLongPress);
+            return;
+        case action_wheel_runtime::ButtonKind::kClose:
+            device_sleep_runtime::NotifyUserActivity();
+            PlayFeedback(feedback_service::FeedbackEvent::kButtonClick);
+            return;
+        case action_wheel_runtime::ButtonKind::kJump:
+            device_sleep_runtime::NotifyUserActivity();
+            PlayFeedback(feedback_service::FeedbackEvent::kButtonClick);
+            JumpFromWheel(wheel.slot);
+            return;
+        case action_wheel_runtime::ButtonKind::kRecord:
+            device_sleep_runtime::NotifyUserActivity();
+            StartRecordingFromWheel();
+            return;
+        case action_wheel_runtime::ButtonKind::kBack:
+            device_sleep_runtime::NotifyUserActivity();
+            break;
+    }
 
     if (HandleDoubleClickStickyBack(event)) {
         device_sleep_runtime::NotifyUserActivity();
@@ -1606,6 +1678,7 @@ void HandlePowerKeyPress(power_key_runtime::Press press, void*)
         vTaskDelay(pdMS_TO_TICKS(50));
         esp_restart();
     }
+    action_wheel_runtime::CloseAll();
     if (press == power_key_runtime::Press::kLong) {
         if constexpr (!kEnablePowerButtonShutdown) {
             ESP_LOGW(kTag, "Power key long press ignored; shutdown is disabled");
@@ -2132,6 +2205,7 @@ void Run()
     InitStorageService();
     InitDisplayService();
     InitUiRefreshRuntime();
+    action_wheel_runtime::Init();
     InitLockScreenRuntime();
     InitOverlayRuntime();
     input_runtime_setup::Configure({

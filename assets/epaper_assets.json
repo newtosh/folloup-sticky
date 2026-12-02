@@ -249,6 +249,14 @@
     {
       "path": "assets/icons/speaker-muted.png",
       "symbol": "kSpeakerMuted"
+    },
+    {
+      "path": "assets/icons/todoist.png",
+      "symbol": "kTodoist"
+    },
+    {
+      "path": "assets/icons/summarize.png",
+      "symbol": "kSummarize"
     }
   ],
   "footer_icons": [],

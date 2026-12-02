@@ -23,10 +23,13 @@ constexpr uint16_t kActionShortPressMs = 300;
 //   - ACTION: 500ms, the hold-to-record latency. Well clear of the tap ceiling so a
 //     normal click can never start a recording by accident.
 //   - UP/DOWN: 350ms before hold-to-repeat scrolling kicks in.
-//   - FN: same as ACTION, so a deliberate hold is needed for its long-press action.
+//   - FN: 400 ms, the hold that opens the action wheel. Above the 180 ms click
+//     and below BOOT's record hold.
 constexpr uint16_t kActionLongPressMs = 500;
 constexpr uint16_t kNavigationLongPressMs = 350;
-constexpr uint16_t kFunctionLongPressMs = 500;
+// 400 ms: above the 180 ms click, below BOOT's 500 ms record hold. Releasing
+// after this opens the action wheel. A shorter press stays a click and does nothing.
+constexpr uint16_t kFunctionLongPressMs = 400;
 
 struct ButtonContext {
     const char* label = nullptr;

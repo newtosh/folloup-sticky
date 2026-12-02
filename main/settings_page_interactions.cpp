@@ -75,6 +75,8 @@ ActivateResult HandlePrimaryActivate(const SettingsPageCoordinator& coordinator)
             return Handled(ActivateIntent::kTestTodoist);
         case SettingsAction::kShutDown:
             return Handled(ActivateIntent::kShutDown);
+        case SettingsAction::kOpenActionWheel:
+            return Handled(ActivateIntent::kShowActionWheel);
         default:
             // Sticky / Todos footer buttons are handled centrally (page_input_runtime).
             return {};
@@ -142,6 +144,9 @@ void ApplyPrimaryActivateResult(const ActivateResult& result,
             return;
         case ActivateIntent::kShutDown:
             Run(callbacks.shut_down);
+            return;
+        case ActivateIntent::kShowActionWheel:
+            Run(callbacks.show_action_wheel);
             return;
         case ActivateIntent::kRefresh:
             Run(callbacks.refresh);

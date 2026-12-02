@@ -65,6 +65,8 @@ extern const EmbeddedImageAsset kWifi4;
 extern const EmbeddedImageAsset kWifiConfig;
 extern const EmbeddedImageAsset kSpeaker;
 extern const EmbeddedImageAsset kSpeakerMuted;
+extern const EmbeddedImageAsset kTodoist;
+extern const EmbeddedImageAsset kSummarize;
 
 }  // namespace epaper_icons
 

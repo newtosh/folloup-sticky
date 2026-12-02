@@ -142,6 +142,10 @@ const EmbeddedImageAsset* GetIcon(EmbeddedIconId id)
             return &epaper_icons::kSpeaker;
         case EmbeddedIconId::kSpeakerMuted:
             return &epaper_icons::kSpeakerMuted;
+        case EmbeddedIconId::kTodoist:
+            return &epaper_icons::kTodoist;
+        case EmbeddedIconId::kSummarize:
+            return &epaper_icons::kSummarize;
         default:
             return nullptr;
     }

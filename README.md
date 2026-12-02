@@ -82,10 +82,12 @@ Followup is driven entirely by the three physical controls: a rocker, the BOOT b
 
 | Control | Action |
 | --- | --- |
-| Rocker up / down | Move the selection; hold to repeat |
-| Rocker down, held | Back out of a list or card you have entered |
-| Rocker middle | Select / confirm |
-| BOOT, tap | Select / confirm |
+| Rocker up / down | Move the selection; hold to repeat. While the action wheel is open, move its highlight |
+| Rocker down, held | Back out of a list or card you have entered. Closes the action wheel |
+| Rocker center, hold, then release | Open the action wheel. It stays open |
+| Rocker center, press | Close the action wheel. Does not select when the wheel is closed |
+| BOOT, tap | Select / confirm. While the wheel is open, jump to the highlighted action |
+| BOOT, double-click | Back one level |
 | BOOT, press and hold | Record — recording starts on the hold and stops when you let go |
 | PWR, tap | Lock the screen, or unlock it |
 | PWR, hold ~1s | Open the shutdown confirmation |

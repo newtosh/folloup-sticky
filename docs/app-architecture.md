@@ -486,10 +486,13 @@ Current app-level button interactions are:
 - `UP` / `DOWN` move roving focus (or scroll an entered control) one step per
   press, with wraparound, on the active screen. Navigation is driven on
   press-down; a plain `UP` / `DOWN` single click (the release event) is inert.
-- `BOOT` and the rocker's middle key (`FN`) both single-click to activate /
-  submit the focused item on the active screen (footer target, page control, or
-  modal action). `button_service::IsPrimaryButton` is what makes the two
-  equivalent.
+- `BOOT` single-clicks to activate / submit the focused item on the active
+  screen (footer target, page control, or modal action). `IsPrimaryButton` is
+  `BOOT` only. The rocker center no longer selects.
+- Hold the rocker center, then release (400 ms), to open the action wheel. It
+  stays open. Up and down move the highlight. `BOOT` jumps. A center press
+  dismisses. The wheel does not open during a recording or on the shutdown card.
+  Double-click `BOOT` is still back, including while the wheel is open.
 - Pressing and **holding** `DOWN` (a long-press) is the app-wide "exit an entered
   control" gesture, handled per screen: it backs out of a control the user has
   stepped into -- e.g. an entered scroll container /
@@ -500,8 +503,8 @@ Current app-level button interactions are:
   shutdown confirmation modal. `PWR` is not a GPIO button: both arrive as AXP2101
   interrupts, decoded by `main/power_key_runtime`. A sustained 6s hold bypasses
   firmware entirely and the PMIC cuts the rails.
-- The rocker middle key has no double-click or long-press action. Lock and
-  shutdown moved to `PWR`; recording is exclusive to `BOOT`.
+- The rocker center's hold opens the action wheel. It has no double-click
+  action. Lock and shutdown stay on `PWR`; recording is exclusive to `BOOT`.
 - Pressing and holding `BOOT` arms then starts the recording-session flow;
   releasing stops it. See [Recording Flow](#recording-flow) for what happens
   between the release and the tag menu.
@@ -1014,7 +1017,7 @@ Current app-shell usage on top of those low-level events is:
 
 - `UP` / `DOWN` press down: move roving focus (wraparound), one step per press.
   A plain `UP` / `DOWN` single click (the release) is inert.
-- `BOOT` or rocker-middle `FN` single click: activate / submit the focused item
+- `BOOT` single click: activate / submit the focused item. Rocker-center hold opens the action wheel
 - hold `DOWN` (long-press): app-wide "exit an entered control" gesture, handled
   per screen (no-op at the app level; replaced the former `DOWN` double-click)
 - short `PWR` press: toggle the lock screen (an AXP2101 interrupt, not a GPIO button)

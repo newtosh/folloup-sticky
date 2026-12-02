@@ -73,7 +73,7 @@ void TodosPageCoordinator::BuildGroups(const std::vector<RecordingEntry>& record
             TimelineEntry timeline_entry = {};
             timeline_entry.todoist_id = item.id;
             timeline_entry.item.header.icon_asset =
-                project_assets::GetIcon(EmbeddedIconId::kTaskStart);
+                project_assets::GetIcon(EmbeddedIconId::kTodoist);
             timeline_entry.item.header.time_text = item.due;
             timeline_entry.item.header.tag_text = PriorityTag(item.priority);
             timeline_entry.item.body_text = item.content.empty() ? "Todoist" : item.content;
