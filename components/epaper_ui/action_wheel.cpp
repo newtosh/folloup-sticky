@@ -7,17 +7,19 @@
 namespace epaper_ui {
 namespace {
 
-constexpr int kOrbit = 118;
-constexpr int kSatRadius = 40;
-constexpr int kHubRadius = 64;
-constexpr int kCenterY = kActionWheelBoxY + 200;
-// Highlight grows the disk by 4px. The hint starts below that, with a gap.
-constexpr int kCircleBottom = kCenterY + kOrbit + kSatRadius + 4;
-constexpr int kHintGap = 24;
-constexpr int kHintY = kCircleBottom + kHintGap;
+constexpr int kOrbit = 160;
+constexpr int kSatRadius = 52;
+constexpr int kHubRadius = 92;
+constexpr int kCenterY = kActionWheelBoxY + 236;
+constexpr int kIconPx = 46;
+constexpr int kBorderPx = 2;
+// Highlight grows the disk by 4px. The hint starts 32px below the lowest disk.
+constexpr int kHintGap = 32;
+constexpr int kLowestDisk = kCenterY + kOrbit + kSatRadius + 4;
+constexpr int kHintY = kLowestDisk + kHintGap;
 
-static_assert(kCenterY - kOrbit - kSatRadius - 4 > kActionWheelBoxY);
-static_assert(kOrbit > kSatRadius + kHubRadius);
+static_assert(kCenterY - kOrbit - kSatRadius - 4 >= kActionWheelBoxY + 6);
+static_assert(kOrbit >= kHubRadius + kSatRadius + 4 + 8);
 static_assert(kHintY + 64 < kActionWheelBoxY + kActionWheelBoxH);
 
 void FillDisk(uint8_t* framebuffer,
@@ -71,9 +73,12 @@ void DrawWheel(uint8_t* framebuffer,
     const UiRect box{kActionWheelBoxX, kActionWheelBoxY, kActionWheelBoxW, kActionWheelBoxH};
     FillPortraitRect(framebuffer, raw_width, raw_height, portrait_width, portrait_height, box,
                      design::color::kWhite);
+    DrawPortraitBorder(framebuffer, raw_width, raw_height, portrait_width, portrait_height, box,
+                       kBorderPx, design::color::kBlack);
     const int cx = kActionWheelBoxX + kActionWheelBoxW / 2;
     const int count = wheel.count < 0 ? 0 : (wheel.count > 8 ? 8 : wheel.count);
-    // Bhaskara I sine, degrees, scaled by 1024. Off by about one pixel at r=118.
+    int lowest = kCenterY;
+    // Bhaskara I sine, degrees, scaled by 1024. Off by about one pixel at r=160.
     auto sin1024 = [](int degrees) {
         int d = ((degrees % 360) + 360) % 360;
         int sign = 1;
@@ -94,6 +99,9 @@ void DrawWheel(uint8_t* framebuffer,
         const int y = kCenterY + (kOrbit * sin1024(deg)) / 1024;
         const bool on = i == wheel.highlight;
         const int radius = kSatRadius + (on ? 4 : 0);
+        if (y + radius > lowest) {
+            lowest = y + radius;
+        }
         if (on) {
             FillDisk(framebuffer, raw_width, raw_height, portrait_width, portrait_height, x, y,
                      radius, design::color::kBlack);
@@ -101,19 +109,20 @@ void DrawWheel(uint8_t* framebuffer,
             FillDisk(framebuffer, raw_width, raw_height, portrait_width, portrait_height, x, y,
                      radius, design::color::kBlack);
             FillDisk(framebuffer, raw_width, raw_height, portrait_width, portrait_height, x, y,
-                     radius - 3, design::color::kWhite);
+                     radius - kBorderPx, design::color::kWhite);
         }
         const EmbeddedImageAsset* icon = wheel.slots[i].icon;
         if (icon != nullptr) {
-            DrawPortraitMonoAsset(framebuffer, raw_width, raw_height, portrait_width,
-                                  portrait_height, x - icon->width / 2, y - icon->height / 2, icon,
-                                  on ? design::color::kWhite : design::color::kBlack);
+            const UiRect dest{x - kIconPx / 2, y - kIconPx / 2, kIconPx, kIconPx};
+            DrawScaledPortraitMonoAsset(framebuffer, raw_width, raw_height, portrait_width,
+                                        portrait_height, dest, icon,
+                                        on ? design::color::kWhite : design::color::kBlack);
         }
     }
     FillDisk(framebuffer, raw_width, raw_height, portrait_width, portrait_height, cx, kCenterY,
              kHubRadius, design::color::kBlack);
     FillDisk(framebuffer, raw_width, raw_height, portrait_width, portrait_height, cx, kCenterY,
-             kHubRadius - 3, design::color::kWhite);
+             kHubRadius - kBorderPx, design::color::kWhite);
     if (count > 0) {
         const int index = wheel.highlight >= 0 && wheel.highlight < count ? wheel.highlight : 0;
         DrawCentered(framebuffer, raw_width, raw_height, portrait_width, portrait_height, cx,
@@ -123,10 +132,11 @@ void DrawWheel(uint8_t* framebuffer,
                      kCenterY + 2, wheel.slots[index].detail, design::TypographyRole::kBody,
                      design::color::kBlack);
     }
-    DrawCentered(framebuffer, raw_width, raw_height, portrait_width, portrait_height, cx, kHintY,
+    const int hint_y = lowest + kHintGap;
+    DrawCentered(framebuffer, raw_width, raw_height, portrait_width, portrait_height, cx, hint_y,
                  "Up/Down move. BOOT jumps.", design::TypographyRole::kBody, design::color::kBlack);
     DrawCentered(framebuffer, raw_width, raw_height, portrait_width, portrait_height, cx,
-                 kHintY + LineHeight(design::TypographyRole::kBody), "Center closes.",
+                 hint_y + LineHeight(design::TypographyRole::kBody), "Center closes.",
                  design::TypographyRole::kBody, design::color::kBlack);
 }
 

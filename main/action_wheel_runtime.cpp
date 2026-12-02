@@ -37,7 +37,7 @@ constexpr Info kCatalog[] = {
     {Slot::kRecord, "record", "Record", "Start a note", EmbeddedIconId::kMicOn},
     {Slot::kTodos, "todos", "Todos", "Local tasks", EmbeddedIconId::kCheckboxChecked},
     {Slot::kTodoist, "todoist", "Todoist", "Inbox", EmbeddedIconId::kTodoist},
-    {Slot::kSummarize, "summarize", "Summarize", "A summary", EmbeddedIconId::kSummarize},
+    {Slot::kSummarize, "summarize", "Summarize", "AI Summary", EmbeddedIconId::kSummarize},
     {Slot::kSettings, "settings", "Settings", "Setup", EmbeddedIconId::kSettings},
     {Slot::kHome, "home", "Home", "Today", EmbeddedIconId::kHome},
     {Slot::kNotes, "notes", "Notes", "Your notes", EmbeddedIconId::kFolder},

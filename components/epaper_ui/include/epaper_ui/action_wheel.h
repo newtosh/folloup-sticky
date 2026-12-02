@@ -10,10 +10,10 @@ namespace epaper_ui {
 // One fixed portrait rectangle. The SSD1677 cannot drive a sub-window, so the
 // panel still does a whole-screen partial; only pixels inside this box change
 // while the wheel is open, moved, or dismissed.
-inline constexpr int kActionWheelBoxX = 40;
-inline constexpr int kActionWheelBoxY = 176;
-inline constexpr int kActionWheelBoxW = 400;
-inline constexpr int kActionWheelBoxH = 520;
+inline constexpr int kActionWheelBoxX = 8;
+inline constexpr int kActionWheelBoxY = 100;
+inline constexpr int kActionWheelBoxW = 464;
+inline constexpr int kActionWheelBoxH = 596;
 
 struct WheelSlotView {
     const EmbeddedImageAsset* icon = nullptr;
