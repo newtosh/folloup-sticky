@@ -41,7 +41,7 @@ std::string TodayActivityLine(const recording_archive_service::Snapshot& archive
     std::string line = "Today: " + std::to_string(notes) + " notes, " + std::to_string(tasks) +
                        " tasks recorded";
     if (todoist) {
-        line += " · " + std::to_string(due.due_today) + " due, " + std::to_string(due.overdue) +
+        line += " - " + std::to_string(due.due_today) + " due, " + std::to_string(due.overdue) +
                 " overdue";
     }
     return line;
