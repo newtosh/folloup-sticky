@@ -1,0 +1,18 @@
+# Always-running internal-stack tasks created by main/ and components/.
+# One line: rtos-name<TAB>entry<TAB>source. New lines warn; they do not fail CI.
+# Regenerate from a build of the tree you want as the baseline:
+#   python3 tools/memory_ci.py --write-baseline
+
+-	WorkerTask	main/input_callback_dispatcher.cpp
+app_sleep	AutoSleepTask	main/device_sleep_runtime.cpp
+axp2101_irq	InterruptTaskEntry	components/axp2101/axp2101.cc
+captive_dns	CaptiveDnsTask	components/wifi_service/wifi_service.cpp
+clip_playback	PlaybackWorker	components/recording_session_service/recording_session_service.cpp
+display_service	DisplayTask	components/display_service/display_service.cpp
+record_capture	CaptureTask	components/recording_service/recording_service.cpp
+sensor_poll	SensorPollTask	components/power_service/power_service.cpp
+sleep_motion	MotionPollingTask	main/device_sleep_runtime.cpp
+timezone_sync	SyncWorker	components/timezone_service/timezone_service.cpp
+ui_refresh	UiRefreshTask	main/ui_refresh_runtime.cpp
+wifi_callbacks	CallbackTask	components/wifi_service/wifi_service.cpp
+wifi_transition	TransitionWorker	components/wifi_service/wifi_service.cpp

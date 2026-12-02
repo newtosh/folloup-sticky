@@ -1,0 +1,46 @@
+# Memory check for PSRAM-stack flash/NVS writes, heavy sys_evt handlers, and two
+# banned sdkconfig options. Allowlist format: docs/memory-ci.md
+#   // memory-ci-allow: psram-flash <task-function> <sink>
+#   // memory-ci-allow: event-handler <handler-function> <sink>
+
+name: memory-ci
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - waveshare-mute
+
+jobs:
+  memory:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5.4
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache ccache and managed components
+        uses: actions/cache@v4
+        with:
+          path: |
+            /root/.ccache
+            managed_components
+          key: memory-ci-${{ hashFiles('sdkconfig.defaults', 'dependencies.lock', '**/idf_component.yml', '**/CMakeLists.txt') }}
+          restore-keys: |
+            memory-ci-
+
+      - name: Build and run the memory check
+        env:
+          IDF_CCACHE_ENABLE: "1"
+          CCACHE_DIR: /root/.ccache
+          EXTRA_CFLAGS: "-fcallgraph-info=su -fstack-usage"
+          EXTRA_CXXFLAGS: "-fcallgraph-info=su -fstack-usage"
+        run: |
+          if [ -n "${IDF_PATH:-}" ]; then
+            . "${IDF_PATH}/export.sh"
+          else
+            . /opt/esp/idf/export.sh
+          fi
+          idf.py build
+          python3 tools/memory_ci.py
