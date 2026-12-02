@@ -44,6 +44,7 @@ constexpr int64_t kRefreshIntervalUs = 60LL * 1000 * 1000;
 constexpr uint8_t kJobDrain = 1;
 constexpr uint8_t kJobRefresh = 2;
 constexpr uint8_t kJobTest = 4;
+constexpr uint8_t kJobPromote = 8;
 
 // Retained copies live in PSRAM. malloc() of 2048 bytes or less stays in
 // internal RAM, and that region is also what lwIP's tcpip task needs for DMA.
@@ -81,6 +82,13 @@ PodPending* s_pending = nullptr;
 size_t s_pending_count = 0;
 std::atomic<uint8_t> s_jobs{0};
 std::atomic<bool> s_worker{false};
+
+struct PromoteSlot {
+    char recording_id[64] = {};
+    char request_id[40] = {};
+    char text[kMaxText + 1] = {};
+};
+PromoteSlot* s_promote = nullptr;
 std::atomic<bool> s_disk_loaded{false};
 std::atomic<bool> s_load_started{false};
 std::atomic<bool> s_portal{false};
@@ -946,6 +954,54 @@ void RefreshInbox(const char* base, const char* key, bool from_test, Event* even
     }
 }
 
+void RunPromote(const char* base, const char* key, Event* event)
+{
+    PromoteSlot job = {};
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (s_promote == nullptr || s_promote->recording_id[0] == '\0') {
+            return;
+        }
+        job = *s_promote;
+        s_promote->recording_id[0] = '\0';
+        s_promote->text[0] = '\0';
+    }
+    if (event == nullptr) {
+        return;
+    }
+    if (!wifi_service::IsConnected()) {
+        event->promote = PromoteOutcome::kOffline;
+        return;
+    }
+    char* payload = QuickPayload(job.text);
+    char url[320] = {};
+    std::snprintf(url, sizeof(url), "%s/v1/tasks/quick", base != nullptr ? base : "");
+    const HttpResult http = HttpRequest(url, key, true, payload, job.request_id);
+    heap_caps_free(payload);
+    char created[48] = {};
+    CopyJsonStringCap(FindKey(http.body, "id"), created, sizeof(created), sizeof(created) - 1);
+    char preview[40] = {};
+    TruncateText(job.text, preview, sizeof(preview));
+    if (http.status == 0) {
+        ESP_LOGW(kTag, "Todoist promote offline text=\"%s\"", preview);
+        event->promote = PromoteOutcome::kOffline;
+        return;
+    }
+    if (http.status < 200 || http.status >= 300 || created[0] == '\0') {
+        ESP_LOGW(kTag, "Todoist promote fail http=%d text=\"%s\"", http.status, preview);
+        event->promote = PromoteOutcome::kFailed;
+        return;
+    }
+    const bool linked = recording_archive_service::SetRecordingTodoistLink(
+        job.recording_id, job.request_id, created);
+    const bool completed =
+        recording_archive_service::MarkRecordingCompleted(job.recording_id, true);
+    ESP_LOGI(kTag, "Todoist promote ok http=%d id=%.8s linked=%d completed=%d text=\"%s\"",
+             http.status, created, linked ? 1 : 0, completed ? 1 : 0, preview);
+    RefreshInbox(base, key, false, event);
+    event->promote = PromoteOutcome::kSent;
+}
+
 void Worker(void*)
 {
     LogHeap("worker start");
@@ -981,6 +1037,10 @@ void Worker(void*)
                 event.message = enabled ? "Todoist: offline" : "Todoist: not set";
                 Notify(event);
             }
+            if ((jobs & kJobPromote) != 0) {
+                event.promote = enabled ? PromoteOutcome::kOffline : PromoteOutcome::kFailed;
+                Notify(event);
+            }
             continue;
         }
         if ((jobs & kJobTest) != 0) {
@@ -1006,7 +1066,11 @@ void Worker(void*)
         if ((jobs & kJobRefresh) != 0) {
             RefreshInbox(url, key, false, &event);
         }
-        if (event.test_finished || event.inbox_changed) {
+        if ((jobs & kJobPromote) != 0) {
+            RunPromote(url, key, &event);
+        }
+        if (event.test_finished || event.inbox_changed ||
+            event.promote != PromoteOutcome::kNone) {
             Notify(event);
         }
     }
@@ -1413,6 +1477,58 @@ void OnTranscriptSaved(const std::string& recording_id, const std::string& trans
     if (queued) {
         RequestJobs(kJobDrain);
     }
+}
+
+void RequestPromote(const std::string& recording_id, const std::string& text)
+{
+    if (recording_id.empty() || text.empty()) {
+        return;
+    }
+    if (!wifi_service::IsConnected() || PortalBlocks()) {
+        Event event = {};
+        event.promote = wifi_service::IsConnected() ? PromoteOutcome::kFailed
+                                                    : PromoteOutcome::kOffline;
+        Notify(event);
+        return;
+    }
+    bool queued = false;
+    bool disabled = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (!EnabledLocked()) {
+            disabled = true;
+        } else if (s_promote == nullptr) {
+            s_promote = static_cast<PromoteSlot*>(
+                heap_caps_calloc(1, sizeof(PromoteSlot), kPsramCaps));
+        }
+        if (s_promote != nullptr) {
+            std::snprintf(s_promote->recording_id, sizeof(s_promote->recording_id), "%s",
+                          recording_id.c_str());
+            const std::string request_id = MakeUuid();
+            std::snprintf(s_promote->request_id, sizeof(s_promote->request_id), "%s",
+                          request_id.c_str());
+            const size_t n = std::min(text.size(), kMaxText);
+            std::memcpy(s_promote->text, text.data(), n);
+            s_promote->text[n] = '\0';
+            queued = s_promote->recording_id[0] != '\0' && s_promote->text[0] != '\0';
+        }
+    }
+    if (disabled) {
+        Event event = {};
+        event.promote = PromoteOutcome::kFailed;
+        Notify(event);
+        return;
+    }
+    char preview[40] = {};
+    TruncateText(text.c_str(), preview, sizeof(preview));
+    ESP_LOGI(kTag, "Todoist promote queued=%d text=\"%s\"", queued ? 1 : 0, preview);
+    if (!queued) {
+        Event event = {};
+        event.promote = PromoteOutcome::kFailed;
+        Notify(event);
+        return;
+    }
+    RequestJobs(kJobPromote);
 }
 
 void EnqueueClose(const std::string& todoist_id)
