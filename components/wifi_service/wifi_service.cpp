@@ -76,7 +76,7 @@ constexpr int kScanStartAttempts = 5;
 constexpr uint32_t kScanStartRetryDelayMs = 100;
 constexpr size_t kMaxPortalPayloadLen = 512;
 constexpr uint32_t kTransitionTaskStackWords = 8192;
-constexpr UBaseType_t kTransitionQueueDepth = 4;
+constexpr UBaseType_t kTransitionQueueDepth = 8;
 constexpr uint32_t kCallbackTaskStackWords = 6144;
 constexpr size_t kMaxPendingCallbacks = 16;
 constexpr const char* kPortalApiScanUri = "/api/scan";
@@ -113,6 +113,9 @@ enum class TransitionRequest : uint8_t {
     kDisconnectStation,
     kStopWifi,
     kStartScan,
+    kStationGotIp,
+    kStationLost,
+    kScanFinished,
 };
 
 struct TransitionItem {
@@ -190,6 +193,13 @@ char s_mdns_host[32] = {};
 char s_lan_url[40] = {};
 Credentials s_saved_credentials;
 KnownNetworkList* s_known = nullptr;
+bool s_known_loaded = false;
+uint32_t s_got_ip_addr = 0;
+bool s_got_ip_pending = false;
+uint8_t s_lost_reason = 0;
+bool s_lost_pending = false;
+uint8_t s_scan_status = 1;
+bool s_scan_event_pending = false;
 bool s_boot_known_scan = false;
 bool s_failover_pending = false;
 bool s_failover_used = false;
@@ -544,6 +554,13 @@ bool PersistKnownList()
     bool have_legacy = false;
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
+        // A list that never loaded must not commit an empty blob. That erase is
+        // what made a saved network disappear across a restart or a Wi-Fi toggle.
+        if (list->count == 0 && !s_known_loaded) {
+            heap_caps_free(bytes);
+            ESP_LOGW(kTag, "Known-list save skipped; in-memory list was not loaded");
+            return false;
+        }
         if (!KnownNetworkListEncode(list, bytes, 512, &written)) {
             heap_caps_free(bytes);
             return false;
@@ -577,6 +594,9 @@ bool PersistKnownList()
     }
     nvs_close(handle);
     heap_caps_free(bytes);
+    if (ok) {
+        s_known_loaded = true;
+    }
     return ok;
 }
 
@@ -585,7 +605,9 @@ void ReloadSavedCredentials()
     KnownNetworkList* list = KnownList();
     nvs_handle_t handle = 0;
     if (list != nullptr && nvs_open(kNvsNamespace, NVS_READWRITE, &handle) == ESP_OK) {
-        if (!LoadKnownBlob(handle, list)) {
+        if (LoadKnownBlob(handle, list)) {
+            s_known_loaded = true;
+        } else {
             std::string legacy_ssid;
             std::string legacy_password;
             LoadString(handle, kSsidKey, &legacy_ssid);
@@ -593,12 +615,14 @@ void ReloadSavedCredentials()
             if (KnownNetworkListMigrateLegacy(list, legacy_ssid.c_str(),
                                               legacy_password.c_str())) {
                 if (StoreKnownBlob(handle, list) && nvs_commit(handle) == ESP_OK) {
+                    s_known_loaded = true;
                     ESP_LOGI(kTag, "Migrated the saved Wi-Fi network into the known list");
                 }
             }
         }
         nvs_close(handle);
     }
+    ESP_LOGI(kTag, "Known networks loaded: %d", list != nullptr ? list->count : 0);
 
     Credentials preferred = {};
     bool boot_scan = false;
@@ -1845,9 +1869,9 @@ void StartConfigPortal()
 }
 
 void HandleWifiEvent(int32_t event_id, void* event_data);
-void HandleIpEvent(int32_t event_id, void* event_data);
 void StartStationAttempt(bool allow_ap_fallback);
 void TransitionWorker(void*);
+bool QueueTransition(TransitionRequest request, const char* reason = nullptr);
 
 void OnWifiEvent(void* arg, esp_event_base_t base, int32_t event_id, void* event_data)
 {
@@ -1860,7 +1884,18 @@ void OnIpEvent(void* arg, esp_event_base_t base, int32_t event_id, void* event_d
 {
     (void)arg;
     (void)base;
-    HandleIpEvent(event_id, event_data);
+    // sys_evt has a 2304-byte stack. Copy the address and leave httpd, NVS, mDNS,
+    // and UI work to the Wi-Fi transition task.
+    if (event_id != IP_EVENT_STA_GOT_IP || event_data == nullptr) {
+        return;
+    }
+    const auto* event = static_cast<const ip_event_got_ip_t*>(event_data);
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        s_got_ip_addr = event->ip_info.ip.addr;
+        s_got_ip_pending = true;
+    }
+    (void)QueueTransition(TransitionRequest::kStationGotIp, "got-ip");
 }
 
 void InitializeStack();
@@ -2064,7 +2099,7 @@ void InitializeStack()
     s_stack_initialized = true;
 }
 
-bool QueueTransition(TransitionRequest request, const char* reason = nullptr)
+bool QueueTransition(TransitionRequest request, const char* reason)
 {
     if (s_transition_queue == nullptr) {
         return false;
@@ -2129,8 +2164,14 @@ void StopWifiNow()
         s_access_point_mode = false;
         s_current_ssid.clear();
         s_ip_address.clear();
+        s_lan_url[0] = '\0';
         s_rssi = 0;
+        // Saved networks stay in NVS and in s_known. Turning Wi-Fi off is not a forget.
     }
+    s_mdns_ip.store(0);
+    s_mdns_wanted.store(false);
+    ESP_LOGI(kTag, "Wi-Fi stopped; keeping %d known network(s)",
+             s_known != nullptr ? s_known->count : 0);
 
     if (s_stack_initialized) {
         esp_err_t err = esp_wifi_stop();
@@ -2685,6 +2726,10 @@ bool ToggleAccessPointInPlace(bool enable)
     return true;
 }
 
+void ApplyStationLost();
+void HandleIpEventFromWorker();
+void HandleScanDoneEvent();
+
 void HandleTransitionRequest(TransitionRequest request)
 {
     switch (request) {
@@ -2721,6 +2766,15 @@ void HandleTransitionRequest(TransitionRequest request)
             break;
         case TransitionRequest::kStopWifi:
             StopWifiNow();
+            break;
+        case TransitionRequest::kStationGotIp:
+            HandleIpEventFromWorker();
+            break;
+        case TransitionRequest::kStationLost:
+            ApplyStationLost();
+            break;
+        case TransitionRequest::kScanFinished:
+            HandleScanDoneEvent();
             break;
     }
 }
@@ -2800,13 +2854,21 @@ void ConsiderKnownFailover(bool scan_ok)
     }
 }
 
-void HandleScanDoneEvent(void* event_data)
+void HandleScanDoneEvent()
 {
+    uint8_t scan_status = 1;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        if (!s_scan_event_pending) {
+            return;
+        }
+        s_scan_event_pending = false;
+        scan_status = s_scan_status;
+    }
     if (s_scan_timeout_timer != nullptr) {
         CheckOrAbort(esp_timer_stop(s_scan_timeout_timer), "esp_timer_stop");
     }
 
-    auto* event = static_cast<wifi_event_sta_scan_done_t*>(event_data);
     uint16_t ap_count = 0;
     esp_err_t status = esp_wifi_scan_get_ap_num(&ap_count);
     if (status != ESP_OK) {
@@ -2853,7 +2915,7 @@ void HandleScanDoneEvent(void* event_data)
         });
     }
 
-    const bool success = event != nullptr && event->status == 0;
+    const bool success = scan_status == 0;
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
         s_scan_snapshot.state = success ? ScanState::kComplete : ScanState::kFailed;
@@ -2961,7 +3023,13 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
     }
 
     if (event_id == WIFI_EVENT_SCAN_DONE) {
-        HandleScanDoneEvent(event_data);
+        const auto* event = static_cast<const wifi_event_sta_scan_done_t*>(event_data);
+        {
+            std::lock_guard<std::mutex> lock(s_state_mutex);
+            s_scan_status = event != nullptr ? static_cast<uint8_t>(event->status) : 1;
+            s_scan_event_pending = true;
+        }
+        (void)QueueTransition(TransitionRequest::kScanFinished, "scan-done");
         return;
     }
 
@@ -2971,11 +3039,32 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
             ESP_LOGI(kTag, "STA disconnect during AP toggle ignored; link still associated");
             return;
         }
+        {
+            std::lock_guard<std::mutex> lock(s_state_mutex);
+            s_lost_reason = event != nullptr ? event->reason : 0;
+            s_lost_pending = true;
+        }
+        (void)QueueTransition(TransitionRequest::kStationLost, "sta-disc");
+        return;
+    }
+}
+
+void ApplyStationLost()
+{
         bool suppress = false;
         bool should_reconnect = false;
         bool attempts_exhausted = false;
         int attempt = 0;
+        uint8_t lost_reason = 0;
         std::string reconnect_ssid;
+        {
+            std::lock_guard<std::mutex> lock(s_state_mutex);
+            if (!s_lost_pending) {
+                return;
+            }
+            s_lost_pending = false;
+            lost_reason = s_lost_reason;
+        }
         {
             std::lock_guard<std::mutex> lock(s_state_mutex);
             suppress = s_suppress_disconnect_event;
@@ -3016,10 +3105,8 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
 
         if (!suppress) {
             Notify(State::kDisconnected,
-                   attempts_exhausted
-                       ? "RECONNECT_EXHAUSTED"
-                       : (event != nullptr ? DisconnectReasonToString(event->reason)
-                                           : "DISCONNECTED"));
+                   attempts_exhausted ? "RECONNECT_EXHAUSTED"
+                                      : DisconnectReasonToString(lost_reason));
             if (attempts_exhausted) {
                 ESP_LOGW(kTag,
                          "Wi-Fi reconnect gave up after %d attempts to ssid=%s; setup AP is the fallback",
@@ -3048,18 +3135,23 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
                 }
             }
         }
-    }
 }
 
-void HandleIpEvent(int32_t event_id, void* event_data)
+void HandleIpEventFromWorker()
 {
-    if (event_id != IP_EVENT_STA_GOT_IP || event_data == nullptr) {
-        return;
+    uint32_t addr = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        if (!s_got_ip_pending) {
+            return;
+        }
+        s_got_ip_pending = false;
+        addr = s_got_ip_addr;
     }
-
-    auto* event = static_cast<ip_event_got_ip_t*>(event_data);
+    esp_ip4_addr_t ip = {};
+    ip.addr = addr;
     char ip_address[32] = {};
-    std::snprintf(ip_address, sizeof(ip_address), IPSTR, IP2STR(&event->ip_info.ip));
+    std::snprintf(ip_address, sizeof(ip_address), IPSTR, IP2STR(&ip));
 
     int rssi = 0;
     wifi_ap_record_t ap_info = {};
@@ -3113,7 +3205,7 @@ void HandleIpEvent(int32_t event_id, void* event_data)
         s_hold_ap_after_connect = false;
         std::snprintf(s_lan_url, sizeof(s_lan_url), "http://%s", ip_address);
     }
-    EnsureMdns(event->ip_info.ip.addr);
+    EnsureMdns(addr);
     StartConfigPortal();
     const bool portal_busy = ap_up && (hold_ap || IsAccessPointInUse());
     if (ap_up && !portal_busy) {
