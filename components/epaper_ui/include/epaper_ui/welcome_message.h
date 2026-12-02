@@ -24,6 +24,9 @@ struct WelcomeMessageStyle {
     design::TypographyRole title_role = design::TypographyRole::kDisplay;
     uint8_t title_color = design::color::kBlack;
     int title_max_width = 0;  // 0 = no wrapping (single line)
+    // 0 = no cap. When set, the title is at most this many lines and the slot is always
+    // that tall, so a shorter or longer title cannot move whatever is drawn below it.
+    int max_title_lines = 0;
     int section_gap = design::welcome_message::kSectionGap;
     int icon_gap = design::welcome_message::kIconGap;
     int icon_y_offset = design::welcome_message::kIconYOffset;

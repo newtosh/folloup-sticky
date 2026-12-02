@@ -51,6 +51,16 @@ struct DueCounts {
     int overdue = 0;
 };
 
+// Home task-tracker slot. No strings: the page maps this to a fixed label.
+enum class LinkState : uint8_t {
+    kNotSetUp = 0,
+    kOffline,
+    kSyncing,
+    kReady,
+};
+
+LinkState TodoistLinkState();
+
 using EventHandler = void (*)(const Event& event, void* context);
 
 void Init();

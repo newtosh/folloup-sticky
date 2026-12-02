@@ -25,7 +25,6 @@
 #include "epaper_ui/summarize_page.h"
 #include "epaper_ui/todos_page.h"
 #include "epaper_ui/time_page.h"
-#include "epaper_ui/vibe_check_page.h"
 #include "epaper_ui/wifi_page.h"
 #include "epaper_panel.h"
 #include "esp_check.h"
@@ -105,7 +104,6 @@ T* NewInPsram()
 epaper_ui::WifiPageState s_wifi_page_state = {};
 epaper_ui::TimePageState s_time_page_state = {};
 epaper_ui::DashboardPageState s_dashboard_page_state = {};
-epaper_ui::VibeCheckPageState s_vibe_check_page_state = {};
 epaper_ui::SummarizePageState s_summarize_page_state = {};
 epaper_ui::NotesPageState s_notes_page_state = {};
 epaper_ui::TodosPageState s_todos_page_state = {};
@@ -127,7 +125,6 @@ struct RenderSnapshot {
     epaper_ui::WifiPageState wifi_page = {};
     epaper_ui::TimePageState time_page = {};
     epaper_ui::DashboardPageState dashboard_page = {};
-    epaper_ui::VibeCheckPageState vibe_check_page = {};
     epaper_ui::SummarizePageState summarize_page = {};
     epaper_ui::NotesPageState notes_page = {};
     epaper_ui::TodosPageState todos_page = {};
@@ -202,7 +199,6 @@ const RenderSnapshot& CaptureRenderSnapshot()
     snapshot.wifi_page = s_wifi_page_state;
     snapshot.time_page = s_time_page_state;
     snapshot.dashboard_page = s_dashboard_page_state;
-    snapshot.vibe_check_page = s_vibe_check_page_state;
     snapshot.summarize_page = s_summarize_page_state;
     snapshot.notes_page = s_notes_page_state;
     snapshot.todos_page = s_todos_page_state;
@@ -413,20 +409,6 @@ void DrawTimeUnderlay(uint8_t* framebuffer, const RenderSnapshot& snapshot)
                             snapshot.time_page,
                             snapshot.status_bar,
                             snapshot.global_footer);
-}
-
-void DrawVibeCheckUnderlay(uint8_t* framebuffer, const RenderSnapshot& snapshot)
-{
-    EpaperPanel& panel = Panel();
-    panel.Clear(true);
-    epaper_ui::DrawVibeCheckPage(framebuffer,
-                                 WAVESHARE_EPD_WIDTH,
-                                 WAVESHARE_EPD_HEIGHT,
-                                 kPortraitWidth,
-                                 kPortraitHeight,
-                                 snapshot.vibe_check_page,
-                                 snapshot.status_bar,
-                                 snapshot.global_footer);
 }
 
 void DrawSummarizeUnderlay(uint8_t* framebuffer, const RenderSnapshot& snapshot)
@@ -703,30 +685,6 @@ esp_err_t ApplyTime(RefreshMode refresh_mode)
     return ESP_OK;
 }
 
-esp_err_t ApplyVibeCheck(RefreshMode refresh_mode)
-{
-    const RenderSnapshot& snapshot = CaptureRenderSnapshot();
-    EpaperPanel& panel = Panel();
-    DrawVibeCheckUnderlay(panel.framebuffer(), snapshot);
-    CaptureUnderlaySnapshot(panel.framebuffer());
-    DrawCurrentOverlays(panel.framebuffer(), snapshot);
-
-    // Publish the screen before driving the panel, not after. The drive takes
-    // seconds, and ScreenActiveForRefresh gates on this value: leaving it stale for
-    // the whole render means an async event arriving mid-transition sees the old
-    // screen, skips merging into this refresh, and lands afterwards as a separate
-    // partial-waveform drive over an image that was already correct.
-    s_current_screen.store(ScreenId::kVibeCheck, std::memory_order_relaxed);
-    RefreshBusyGuard refresh_busy;
-    const esp_err_t err = RefreshForMode(panel, refresh_mode);
-    if (err != ESP_OK) {
-        return err;
-    }
-
-    LogMetrics(panel.metrics());
-    return ESP_OK;
-}
-
 esp_err_t ApplySummarize(RefreshMode refresh_mode)
 {
     const RenderSnapshot& snapshot = CaptureRenderSnapshot();
@@ -984,9 +942,6 @@ esp_err_t RefreshCurrentScreenRegionLocked()
         case ScreenId::kTime:
             DrawTimeUnderlay(panel.framebuffer(), snapshot);
             break;
-        case ScreenId::kVibeCheck:
-            DrawVibeCheckUnderlay(panel.framebuffer(), snapshot);
-            break;
         case ScreenId::kSummarize:
             DrawSummarizeUnderlay(panel.framebuffer(), snapshot);
             break;
@@ -1052,8 +1007,6 @@ esp_err_t RefreshCurrentScreenLocked(RefreshMode refresh_mode)
             return ApplyWifi(refresh_mode);
         case ScreenId::kTime:
             return ApplyTime(refresh_mode);
-        case ScreenId::kVibeCheck:
-            return ApplyVibeCheck(refresh_mode);
         case ScreenId::kSummarize:
             return ApplySummarize(refresh_mode);
         case ScreenId::kNotes:
@@ -1157,8 +1110,6 @@ void DisplayTask(void*)
                 err = ApplySettings(command.refresh_request.refresh_mode);
             } else if (command.screen == ScreenId::kTime) {
                 err = ApplyTime(command.refresh_request.refresh_mode);
-            } else if (command.screen == ScreenId::kVibeCheck) {
-                err = ApplyVibeCheck(command.refresh_request.refresh_mode);
             } else if (command.screen == ScreenId::kSummarize) {
                 err = ApplySummarize(command.refresh_request.refresh_mode);
             } else if (command.screen == ScreenId::kNotes) {
@@ -1375,17 +1326,6 @@ esp_err_t SetDashboardPageState(const epaper_ui::DashboardPageState& state)
 
     std::lock_guard<std::mutex> lock(s_state_mutex);
     s_dashboard_page_state = state;
-    return ESP_OK;
-}
-
-esp_err_t SetVibeCheckPageState(const epaper_ui::VibeCheckPageState& state)
-{
-    if (!s_initialized) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    std::lock_guard<std::mutex> lock(s_state_mutex);
-    s_vibe_check_page_state = state;
     return ESP_OK;
 }
 

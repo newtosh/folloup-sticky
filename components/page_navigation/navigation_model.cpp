@@ -141,24 +141,13 @@ NavigationModel BuildDashboardPageNavigationModel()
     NavigationModel model = {};
     model.scope = NavigationScope::kDashboard;
 
-    for (int index = 0; index < 5; ++index) {
+    for (int index = 0; index < 4; ++index) {
         AddItem(model, NavigationItemSection::kDashboardPageMenu,
                 NavigationItemRole::kDashboardMenuItem, index);
     }
     AddFooterItems(model);
     // Mute toggle: dashboard only, last in the footer row (right of Settings).
     AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterMute, 5);
-    return model;
-}
-
-NavigationModel BuildVibeCheckPageNavigationModel()
-{
-    NavigationModel model = {};
-    model.scope = NavigationScope::kVibeCheck;
-
-    AddItem(model, NavigationItemSection::kVibeCheckPageControls,
-            NavigationItemRole::kVibeCheckPageCard, 0);
-    AddFooterItems(model);
     return model;
 }
 

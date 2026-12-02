@@ -29,6 +29,38 @@ int WrapWidthForIcon(const WelcomeMessageStyle& style, const EmbeddedImageAsset*
     return max_width;
 }
 
+std::vector<std::string> TitleLines(const WelcomeMessageStyle& style, const std::string& text,
+                                    int width)
+{
+    std::vector<std::string> lines = WrapTextToWidth(style.title_role, text, width);
+    const int cap = style.max_title_lines;
+    if (cap <= 0 || static_cast<int>(lines.size()) <= cap) {
+        return lines;
+    }
+    std::string last = lines[static_cast<size_t>(cap - 1)];
+    while (!last.empty() && last.back() == ' ') {
+        last.pop_back();
+    }
+    while (!last.empty() && MeasureText(style.title_role, last + "...") > width) {
+        last.pop_back();
+    }
+    while (!last.empty() && last.back() == ' ') {
+        last.pop_back();
+    }
+    last += "...";
+    lines.resize(static_cast<size_t>(cap - 1));
+    lines.push_back(std::move(last));
+    return lines;
+}
+
+int TitleLineCount(const WelcomeMessageStyle& style, int wrapped)
+{
+    if (style.max_title_lines > 0) {
+        return style.max_title_lines;
+    }
+    return wrapped;
+}
+
 }  // namespace
 
 std::string WelcomeMessageTitle(uint32_t seed)
@@ -53,9 +85,9 @@ UiRect WelcomeMessageBounds(int origin_x,
 
     const EmbeddedImageAsset* icon = TitleIcon(style);
     const std::vector<std::string> lines =
-        WrapTextToWidth(style.title_role, state.title_text, WrapWidthForIcon(style, icon));
+        TitleLines(style, state.title_text, WrapWidthForIcon(style, icon));
     const int line_height = std::max(1, LineHeight(style.title_role));
-    const int title_height = static_cast<int>(lines.size()) * line_height;
+    const int title_height = TitleLineCount(style, static_cast<int>(lines.size())) * line_height;
 
     int title_width = 0;
     for (size_t i = 0; i < lines.size(); ++i) {
@@ -93,7 +125,7 @@ void DrawWelcomeMessage(uint8_t* framebuffer,
 
     const EmbeddedImageAsset* icon = TitleIcon(style);
     const std::vector<std::string> lines =
-        WrapTextToWidth(style.title_role, state.title_text, WrapWidthForIcon(style, icon));
+        TitleLines(style, state.title_text, WrapWidthForIcon(style, icon));
     const int line_height = std::max(1, LineHeight(style.title_role));
 
     int cursor_y = title_y;

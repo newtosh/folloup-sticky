@@ -700,7 +700,7 @@ std::vector<RecordingEntry> FilterWindowedEntries(const std::vector<RecordingEnt
 // Gather source entries from already-transcribed recordings. Audio-only recordings (no
 // transcript yet) are skipped and counted -- summarizing does NOT transcribe on the fly, since
 // that means one blocking Gemini round-trip per recording (slow, and prone to 503/timeout that
-// tanks the whole run). Recordings are transcribed at capture time; ideas via the Vibe Check star.
+// tanks the whole run). Recordings are transcribed at capture time.
 std::vector<SourceEntry> CollectSourceEntries(SummaryKind kind,
                                               const std::vector<RecordingEntry>& entries,
                                               int* transcript_count_out, int* missing_count_out)

@@ -19,7 +19,6 @@
 #include "epaper_ui/summarize_page.h"
 #include "epaper_ui/todos_page.h"
 #include "epaper_ui/toast.h"
-#include "epaper_ui/vibe_check_page.h"
 #include "epaper_ui/wifi_page.h"
 #include "esp_err.h"
 
@@ -30,7 +29,6 @@ enum class ScreenId {
     kSettings,
     kWifi,
     kTime,
-    kVibeCheck,
     kSummarize,
     kNotes,
     kTodos,
@@ -95,7 +93,6 @@ esp_err_t SetSettingsPageState(const epaper_ui::SettingsPageState& state);
 esp_err_t SetWifiPageState(const epaper_ui::WifiPageState& state);
 esp_err_t SetTimePageState(const epaper_ui::TimePageState& state);
 esp_err_t SetDashboardPageState(const epaper_ui::DashboardPageState& state);
-esp_err_t SetVibeCheckPageState(const epaper_ui::VibeCheckPageState& state);
 esp_err_t SetSummarizePageState(const epaper_ui::SummarizePageState& state);
 esp_err_t SetNotesPageState(const epaper_ui::NotesPageState& state);
 esp_err_t SetTodosPageState(const epaper_ui::TodosPageState& state);

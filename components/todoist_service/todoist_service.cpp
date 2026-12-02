@@ -1167,6 +1167,24 @@ void SetEventHandler(EventHandler handler, void* context)
     s_handler_context = context;
 }
 
+LinkState TodoistLinkState()
+{
+    std::lock_guard<std::mutex> lock(s_mutex);
+    if (!EnabledLocked()) {
+        return LinkState::kNotSetUp;
+    }
+    if (!s_network_up) {
+        return LinkState::kOffline;
+    }
+    if (s_worker.load()) {
+        return LinkState::kSyncing;
+    }
+    if (s_last_error != nullptr && s_last_error[0] != '\0') {
+        return LinkState::kOffline;
+    }
+    return LinkState::kReady;
+}
+
 void SetNetworkUp(bool connected)
 {
     bool kick = false;

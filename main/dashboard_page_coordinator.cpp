@@ -168,24 +168,27 @@ epaper_ui::DashboardPageState DashboardPageCoordinator::BuildState() const
     FillCurrentDate(&state.welcome_message.current_date);
     state.welcome_message.title_text = TodayActivityLine(archive_);
 
-    // Empty archive: invite the first capture. Otherwise show the task tracker.
-    if (archive_.recording_count == 0) {
-        state.shows_completion_banner = true;
-        state.completion_banner.icon = EmbeddedIconId::kTaskStart;
-        state.completion_banner.message_text = "Capture your first note with the mic";
+    state.shows_completion_banner = false;
+    state.current_progress.label_text = "Task tracker";
+    const int total = archive_.todo_recording_count;
+    const int done = archive_.completed_todo_count;
+    const todoist_service::LinkState link = todoist_service::TodoistLinkState();
+    if (link == todoist_service::LinkState::kNotSetUp) {
+        state.current_progress.status_text = "Not set up";
+        state.current_progress.progress_percent = 0;
+    } else if (link == todoist_service::LinkState::kOffline) {
+        state.current_progress.status_text = "Offline";
+        state.current_progress.progress_percent = 0;
+    } else if (link == todoist_service::LinkState::kSyncing) {
+        state.current_progress.status_text = "Syncing";
+        state.current_progress.progress_percent = 0;
+    } else if (total <= 0) {
+        state.current_progress.status_text = "No tasks yet";
+        state.current_progress.progress_percent = 0;
     } else {
-        state.shows_completion_banner = false;
-        state.current_progress.label_text = "Task tracker";
-        const int total = archive_.todo_recording_count;
-        const int done = archive_.completed_todo_count;
-        if (total > 0) {
-            state.current_progress.status_text =
-                std::to_string(done) + "/" + std::to_string(total) + " completed";
-            state.current_progress.progress_percent = (done * 100) / total;
-        } else {
-            state.current_progress.status_text = "No tasks yet";
-            state.current_progress.progress_percent = 0;
-        }
+        state.current_progress.status_text =
+            std::to_string(done) + "/" + std::to_string(total) + " completed";
+        state.current_progress.progress_percent = (done * 100) / total;
     }
 
     state.menu.selected_index = FocusedMenuIndex();

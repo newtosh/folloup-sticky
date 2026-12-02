@@ -12,7 +12,6 @@ enum class NavigationScope : uint8_t {
     kWifi,
     kTime,
     kDashboard,
-    kVibeCheck,
     kSummarize,
     kNotes,
     kTodos,
@@ -28,7 +27,6 @@ enum class NavigationItemSection : uint8_t {
     kWifiPageControls,
     kTimePageControls,
     kDashboardPageMenu,
-    kVibeCheckPageControls,
     kSummarizePageControls,
     kNotesPageTimelineGroups,
     kTodosPageTimelineGroups,
@@ -58,7 +56,6 @@ enum class NavigationItemRole : uint8_t {
     kTimePageYear,
     kTimePageSave,
     kDashboardMenuItem,
-    kVibeCheckPageCard,
     kSummarizePageSegmentControl,
     kSummarizePageScrollContainer,
     kSummarizePageGetSummaryButton,
@@ -105,7 +102,6 @@ NavigationModel BuildSettingsPageNavigationModel(bool with_back = false,
 NavigationModel BuildWifiPageNavigationModel();
 NavigationModel BuildTimePageNavigationModel();
 NavigationModel BuildDashboardPageNavigationModel();
-NavigationModel BuildVibeCheckPageNavigationModel();
 NavigationModel BuildSummarizePageNavigationModel();
 NavigationModel BuildNotesPageNavigationModel(int timeline_group_count);
 NavigationModel BuildTodosPageNavigationModel(int timeline_group_count);
