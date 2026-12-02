@@ -31,6 +31,13 @@ const EmbeddedImageAsset* PinIcon()
     return project_assets::GetIcon(EmbeddedIconId::kPin);
 }
 
+const char* PriorityTag(int priority)
+{
+    static const char* kTags[] = {"p1", "p2", "p3", "p4"};
+    const int index = priority >= 1 && priority <= 4 ? priority - 1 : 0;
+    return kTags[index];
+}
+
 }  // namespace
 
 TodosPageCoordinator::TodosPageCoordinator() = default;
@@ -68,7 +75,7 @@ void TodosPageCoordinator::BuildGroups(const std::vector<RecordingEntry>& record
             timeline_entry.item.header.icon_asset =
                 project_assets::GetIcon(EmbeddedIconId::kTaskStart);
             timeline_entry.item.header.time_text = item.due;
-            timeline_entry.item.header.tag_text = item.priority >= 4 ? "!" : "";
+            timeline_entry.item.header.tag_text = PriorityTag(item.priority);
             timeline_entry.item.body_text = item.content.empty() ? "Todoist" : item.content;
             timeline_entry.item.accessory.kind = epaper_ui::ListItemAccessoryKind::kCheckbox;
             group.entries.push_back(std::move(timeline_entry));

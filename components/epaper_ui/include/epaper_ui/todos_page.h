@@ -15,6 +15,10 @@ struct TodosPageState {
     int navigation_focus_index = -1;
     std::string title_text = "Todos";
     TimelineListState timeline = {};
+    // Cached Todoist task, drawn instead of the list. Text comes from the selected row.
+    bool task_detail = false;
+    // 0 = Complete, 1 = Back.
+    int task_detail_focus = 0;
 
     bool operator==(const TodosPageState& other) const = default;
 };

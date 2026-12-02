@@ -52,6 +52,8 @@ bool s_item_actions_pending = false;
 SelectedEntrySnapshot s_item_actions_entry = {};
 std::vector<ItemAction> s_item_actions = {};
 std::string s_pending_view_details_id = {};
+bool s_task_detail = false;
+int s_task_detail_focus = 0;
 
 void AdvanceInteractionGenerationLocked()
 {
@@ -107,7 +109,13 @@ page_navigation::NavigationItemRole FooterRoleForFooterItem(footer_runtime::Foot
 
 epaper_ui::TodosPageState BuildStateLocked()
 {
-    return s_coordinator.BuildState();
+    epaper_ui::TodosPageState state = s_coordinator.BuildState();
+    if (s_task_detail) {
+        state.task_detail = true;
+        state.task_detail_focus = s_task_detail_focus;
+        state.title_text = "Task";
+    }
+    return state;
 }
 
 footer_runtime::ProjectionState BuildFooterProjectionStateLocked()
@@ -160,14 +168,33 @@ page_actions::FocusMoveOutcome MoveFocus(int delta)
     page_actions::FocusMoveOutcome result = {};
     int old_focus_index = -1;
     int new_focus_index = -1;
+    bool detail = false;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        old_focus_index = s_coordinator.focus().index();
-        result = todos_page_interactions::HandleMoveFocus(s_coordinator, delta);
-        if (!result.handled) {
-            return result;
+        if (s_task_detail) {
+            const int step = delta > 0 ? 1 : (delta < 0 ? -1 : 0);
+            int next = s_task_detail_focus + step;
+            if (next < 0) {
+                next = 0;
+            } else if (next > 1) {
+                next = 1;
+            }
+            result.handled = true;
+            result.play_navigation_cue = next != s_task_detail_focus;
+            result.apply_page_state = next != s_task_detail_focus;
+            s_task_detail_focus = next;
+            detail = true;
+        } else {
+            old_focus_index = s_coordinator.focus().index();
+            result = todos_page_interactions::HandleMoveFocus(s_coordinator, delta);
+            if (!result.handled) {
+                return result;
+            }
+            new_focus_index = s_coordinator.focus().index();
         }
-        new_focus_index = s_coordinator.focus().index();
+    }
+    if (detail) {
+        return result;
     }
     result.sync_footer_projection =
         FooterProjectionChangedForFocusIndexes(old_focus_index, new_focus_index);
@@ -176,8 +203,30 @@ page_actions::FocusMoveOutcome MoveFocus(int delta)
 
 todos_page_interactions::ActivateResult ActivateFocusedItem()
 {
-    std::lock_guard<std::mutex> lock(s_mutex);
-    return todos_page_interactions::HandlePrimaryActivate(s_coordinator);
+    todos_page_interactions::ActivateResult result = {};
+    std::string close_id;
+    bool complete = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (!s_task_detail) {
+            return todos_page_interactions::HandlePrimaryActivate(s_coordinator);
+        }
+        result.handled = true;
+        result.play_activate_cue = true;
+        complete = s_task_detail_focus == 0;
+        if (complete) {
+            if (const TodosPageCoordinator::TimelineEntry* entry = s_coordinator.SelectedEntry()) {
+                close_id = entry->todoist_id;
+            }
+        }
+        s_task_detail = false;
+    }
+    if (complete && !close_id.empty()) {
+        todoist_service::EnqueueClose(close_id);
+        (void)SyncFromArchive(false);
+    }
+    (void)UpdateDisplayStateAndRequestRefresh(display_service::RefreshMode::kFull);
+    return result;
 }
 
 footer_runtime::ProjectionState BuildFooterProjectionState()
@@ -220,6 +269,8 @@ void ResetFocus()
     footer_runtime::ProjectionState projection = {};
     {
         std::lock_guard<std::mutex> lock(s_mutex);
+        s_task_detail = false;
+        s_task_detail_focus = 0;
         AdvanceInteractionGenerationLocked();
         projection = BuildFooterProjectionStateLocked();
     }
@@ -247,12 +298,22 @@ esp_err_t SyncFromArchive(bool request_refresh_if_active)
 bool ExitActiveControl()
 {
     bool exited = false;
+    bool closed_detail = false;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        exited = s_coordinator.ExitItemList();
+        if (s_task_detail) {
+            s_task_detail = false;
+            s_task_detail_focus = 0;
+            exited = true;
+            closed_detail = true;
+        } else {
+            exited = s_coordinator.ExitItemList();
+        }
     }
     if (exited) {
-        (void)UpdateDisplayStateAndRequestRefresh(display_service::RefreshMode::kPartial);
+        (void)UpdateDisplayStateAndRequestRefresh(closed_detail
+                                                      ? display_service::RefreshMode::kFull
+                                                      : display_service::RefreshMode::kPartial);
     }
     return exited;
 }
@@ -296,21 +357,16 @@ bool ShowItemActionsModal()
         };
         s_item_actions.clear();
         modal.title_text = "Todo";
-        if (todoist_service::GetSettings().enabled) {
-            modal.items.push_back({"Refresh inbox"});
-            s_item_actions.push_back(ItemAction::kRefresh);
-        }
         const bool remote = entry->recording_id.empty() && !entry->todoist_id.empty();
+        const bool refresh = todoist_service::GetSettings().enabled;
         // Only offered when the row actually has audio on the card; a transcript-only
         // entry would otherwise show an action that silently does nothing.
         if (!remote && !entry->recording_path.empty()) {
             modal.items.push_back({"Play recording"});
             s_item_actions.push_back(ItemAction::kPlayRecording);
         }
-        if (!remote) {
-            modal.items.push_back({"View details"});
-            s_item_actions.push_back(ItemAction::kViewDetails);
-        }
+        modal.items.push_back({"View details"});
+        s_item_actions.push_back(ItemAction::kViewDetails);
         if (!remote) {
             modal.items.push_back({entry->follow_up ? "Remove follow-up" : "Follow up"});
             s_item_actions.push_back(ItemAction::kFollowUp);
@@ -322,6 +378,11 @@ bool ShowItemActionsModal()
         if (!remote) {
             modal.items.push_back({"Delete"});
             s_item_actions.push_back(ItemAction::kDelete);
+        }
+        // Remote order is View details, Complete, Refresh inbox, Close.
+        if (refresh) {
+            modal.items.push_back({"Refresh inbox"});
+            s_item_actions.push_back(ItemAction::kRefresh);
         }
         modal.items.push_back({"Close"});
         s_item_actions.push_back(ItemAction::kClose);
@@ -365,8 +426,17 @@ bool HandleItemActionSelection(int selected_index)
             (void)clip_playback_runtime::PlayFileAsync(entry.recording_path);
             break;
         case ItemAction::kViewDetails: {
-            std::lock_guard<std::mutex> lock(s_mutex);
-            s_pending_view_details_id = entry.recording_id;
+            if (entry.recording_id.empty() && !entry.todoist_id.empty()) {
+                {
+                    std::lock_guard<std::mutex> lock(s_mutex);
+                    s_task_detail = true;
+                    s_task_detail_focus = 0;
+                }
+                (void)UpdateDisplayStateAndRequestRefresh(display_service::RefreshMode::kFull);
+            } else {
+                std::lock_guard<std::mutex> lock(s_mutex);
+                s_pending_view_details_id = entry.recording_id;
+            }
             break;
         }
         case ItemAction::kFollowUp: {
