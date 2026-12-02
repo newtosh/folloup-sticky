@@ -40,6 +40,9 @@ bool HandleItemActionSelection(int selected_index);
 // The recording id whose details were requested via the modal (deferred so app_shell opens the
 // Details screen after input dispatch returns). Empty when none is pending.
 std::string ConsumePendingViewDetails();
+// After a successful promote: show the Todoist tab and rebuild the list.
+void ShowTodoistTab();
+void ShowLocalTab();
 
 // Optimistically reflect a follow-up / completion change from the modal and repaint.
 void SetEntryFollowUpState(const std::string& recording_id, bool follow_up,

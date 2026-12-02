@@ -76,6 +76,7 @@ enum class NavigationItemRole : uint8_t {
     kSettingsListItem,
     kWifiPageBack,
     kTimePageBack,
+    kTodosPageTabs,
 };
 
 struct NavigationItemDescriptor {
@@ -104,7 +105,7 @@ NavigationModel BuildTimePageNavigationModel();
 NavigationModel BuildDashboardPageNavigationModel();
 NavigationModel BuildSummarizePageNavigationModel();
 NavigationModel BuildNotesPageNavigationModel(int timeline_group_count);
-NavigationModel BuildTodosPageNavigationModel(int timeline_group_count);
+NavigationModel BuildTodosPageNavigationModel(int timeline_group_count, bool with_tabs = false);
 NavigationModel BuildFollowUpPageNavigationModel(int timeline_group_count);
 // with_transcribe adds a focusable Transcribe button (shown only for audio-only recordings that
 // have no transcript yet); when false the page has just the Back button.

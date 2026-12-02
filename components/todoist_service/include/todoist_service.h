@@ -39,9 +39,17 @@ struct Status {
     std::string last_error = {};
 };
 
+enum class PromoteOutcome : uint8_t {
+    kNone = 0,
+    kSent,
+    kOffline,
+    kFailed,
+};
+
 struct Event {
     bool test_finished = false;
     bool inbox_changed = false;
+    PromoteOutcome promote = PromoteOutcome::kNone;
     std::string message = {};
 };
 
@@ -88,6 +96,8 @@ void RequestRefreshIfStale();
 // After a Task transcript is on the SD card. No-op unless Todoist is enabled.
 void OnTranscriptSaved(const std::string& recording_id, const std::string& transcript);
 void EnqueueClose(const std::string& todoist_id);
+// One-shot quick-add of a local todo. Does not queue a retry. Result arrives on the event.
+void RequestPromote(const std::string& recording_id, const std::string& text);
 
 void RegisterPortalRoutes(httpd_handle_t server);
 

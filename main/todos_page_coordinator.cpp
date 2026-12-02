@@ -42,8 +42,33 @@ const char* PriorityTag(int priority)
 
 TodosPageCoordinator::TodosPageCoordinator() = default;
 
+int FocusIndexForGroup(const page_navigation::NavigationModel& model, int group_index)
+{
+    for (int index = 0; index < model.item_count; ++index) {
+        const page_navigation::NavigationItemDescriptor* item = model.ItemAt(index);
+        if (item != nullptr &&
+            item->role == page_navigation::NavigationItemRole::kTodosPageTimelineGroup &&
+            item->item_index == group_index) {
+            return index;
+        }
+    }
+    return 0;
+}
+
 void TodosPageCoordinator::BuildGroups(const std::vector<RecordingEntry>& recordings)
 {
+    const bool enabled =
+        todoist_service::TodoistLinkState() != todoist_service::LinkState::kNotSetUp;
+    if (!enabled) {
+        show_tabs_ = false;
+        tabs_active_ = false;
+        tab_index_ = 0;
+    } else if (!show_tabs_) {
+        show_tabs_ = true;
+        tab_index_ = 0;
+    }
+    const bool inbox_tab = show_tabs_ && tab_index_ == 0;
+
     timeline_groups_.clear();
 
     std::vector<const RecordingEntry*> sorted;
@@ -58,7 +83,7 @@ void TodosPageCoordinator::BuildGroups(const std::vector<RecordingEntry>& record
     });
 
     const todoist_service::InboxView inbox = todoist_service::CopyInbox();
-    if (inbox.have_cache) {
+    if (inbox_tab) {
         char stamp[8] = "sync";
         if (inbox.synced_unix > 0) {
             const time_t when = static_cast<time_t>(inbox.synced_unix);
@@ -84,6 +109,9 @@ void TodosPageCoordinator::BuildGroups(const std::vector<RecordingEntry>& record
     }
 
     for (const RecordingEntry* entry_ptr : sorted) {
+        if (inbox_tab) {
+            break;
+        }
         if (!entry_ptr->metadata.todoist_id.empty()) {
             bool shown_in_inbox = false;
             for (const todoist_service::InboxItem& item : inbox.tasks) {
@@ -150,7 +178,8 @@ void TodosPageCoordinator::Show(const std::vector<RecordingEntry>& recordings)
     active_group_index_ = -1;
     selected_recording_id_.clear();
     BuildGroups(recordings);
-    navigation_model_ = page_navigation::BuildTodosPageNavigationModel(TimelineGroupCount());
+    navigation_model_ =
+        page_navigation::BuildTodosPageNavigationModel(TimelineGroupCount(), show_tabs_);
     focus_.Configure(navigation_model_.item_count, 0);
     item_focus_.Configure(0, 0);
     visible_group_index_ = TimelineGroupCount() > 0 ? 0 : -1;
@@ -159,6 +188,7 @@ void TodosPageCoordinator::Show(const std::vector<RecordingEntry>& recordings)
 void TodosPageCoordinator::RefreshFromArchive(const std::vector<RecordingEntry>& recordings)
 {
     const bool was_active = item_list_active_;
+    const bool was_tabs = tabs_active_;
     const std::string selected_id = selected_recording_id_;
     const int focused_group = FocusedTimelineGroupIndex();
     std::string focused_date_key;
@@ -169,10 +199,23 @@ void TodosPageCoordinator::RefreshFromArchive(const std::vector<RecordingEntry>&
     item_list_active_ = false;
     active_group_index_ = -1;
     BuildGroups(recordings);
-    navigation_model_ = page_navigation::BuildTodosPageNavigationModel(TimelineGroupCount());
+    navigation_model_ =
+        page_navigation::BuildTodosPageNavigationModel(TimelineGroupCount(), show_tabs_);
     focus_.Configure(navigation_model_.item_count, 0);
     item_focus_.Configure(0, 0);
     visible_group_index_ = TimelineGroupCount() > 0 ? 0 : -1;
+
+    if (was_tabs && show_tabs_) {
+        tabs_active_ = true;
+        tab_focus_.Configure(2, tab_index_);
+        const int tabs_index =
+            navigation_model_.IndexOfRole(page_navigation::NavigationItemRole::kTodosPageTabs);
+        if (tabs_index >= 0) {
+            SetFocusIndex(tabs_index);
+        }
+        return;
+    }
+    tabs_active_ = false;
 
     if (was_active && !selected_id.empty() && FocusRecording(selected_id, true)) {
         return;
@@ -180,7 +223,7 @@ void TodosPageCoordinator::RefreshFromArchive(const std::vector<RecordingEntry>&
     if (!focused_date_key.empty()) {
         for (size_t index = 0; index < timeline_groups_.size(); ++index) {
             if (timeline_groups_[index].date_key == focused_date_key) {
-                SetFocusIndex(static_cast<int>(index));
+                SetFocusIndex(FocusIndexForGroup(navigation_model_, static_cast<int>(index)));
                 break;
             }
         }
@@ -209,6 +252,16 @@ bool TodosPageCoordinator::MoveFocus(int delta)
 {
     if (delta == 0) {
         return false;
+    }
+    if (tabs_active_) {
+        if (!tab_focus_.Move(delta)) {
+            return false;
+        }
+        if (tab_focus_.index() != tab_index_) {
+            tab_index_ = tab_focus_.index();
+            tab_changed_ = true;
+        }
+        return true;
     }
     if (item_list_active_) {
         if (!item_focus_.Move(delta)) {
@@ -397,11 +450,63 @@ bool TodosPageCoordinator::IsRoleFocused(page_navigation::NavigationItemRole rol
     return navigation_model_.IsRoleSelected(focus_.index(), role);
 }
 
+bool TodosPageCoordinator::EnterTabs()
+{
+    if (!show_tabs_ || tabs_active_) {
+        return false;
+    }
+    tabs_active_ = true;
+    tab_focus_.Configure(2, tab_index_);
+    return true;
+}
+
+bool TodosPageCoordinator::ExitTabs()
+{
+    if (!tabs_active_) {
+        return false;
+    }
+    tab_index_ = tab_focus_.index();
+    tabs_active_ = false;
+    return true;
+}
+
+bool TodosPageCoordinator::TakeTabChanged()
+{
+    const bool changed = tab_changed_;
+    tab_changed_ = false;
+    return changed;
+}
+
+void TodosPageCoordinator::ShowTodoistTab()
+{
+    if (!show_tabs_) {
+        return;
+    }
+    tab_index_ = 0;
+    tabs_active_ = false;
+    tab_focus_.Configure(2, 0);
+}
+
+void TodosPageCoordinator::ShowLocalTab()
+{
+    if (!show_tabs_) {
+        return;
+    }
+    tab_index_ = 1;
+    tabs_active_ = false;
+    tab_focus_.Configure(2, 1);
+}
+
 epaper_ui::TodosPageState TodosPageCoordinator::BuildState() const
 {
     epaper_ui::TodosPageState state = {};
     state.title_text = "Todos";
     state.navigation_focus_index = focus_.index();
+    state.show_tabs = show_tabs_;
+    state.tab_index = tab_index_;
+    state.tabs_focused =
+        IsRoleFocused(page_navigation::NavigationItemRole::kTodosPageTabs) || tabs_active_;
+    state.tabs_active = tabs_active_;
 
     epaper_ui::TimelineListState timeline = {};
     timeline.item_label_plural = "Todos";

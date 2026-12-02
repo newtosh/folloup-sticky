@@ -11,6 +11,13 @@ ActivateResult HandlePrimaryActivate(TodosPageCoordinator& coordinator)
 {
     ActivateResult result = {};
 
+    if (coordinator.IsRoleFocused(NavigationItemRole::kTodosPageTabs)) {
+        result.handled = true;
+        result.play_activate_cue = true;
+        result.apply_page_state = coordinator.EnterTabs();
+        return result;
+    }
+
     if (coordinator.IsRoleFocused(NavigationItemRole::kTodosPageTimelineGroup)) {
         result.handled = true;
         if (coordinator.item_list_active()) {

@@ -29,6 +29,7 @@ enum class ItemAction : uint8_t {
     kComplete,
     kRefresh,
     kDelete,
+    kPromote,
     kClose,
 };
 
@@ -54,6 +55,8 @@ std::vector<ItemAction> s_item_actions = {};
 std::string s_pending_view_details_id = {};
 bool s_task_detail = false;
 int s_task_detail_focus = 0;
+bool s_promote = false;
+int s_promote_focus = 0;
 
 void AdvanceInteractionGenerationLocked()
 {
@@ -115,6 +118,10 @@ epaper_ui::TodosPageState BuildStateLocked()
         state.task_detail_focus = s_task_detail_focus;
         state.title_text = "Task";
     }
+    if (s_promote) {
+        state.promote_confirm = true;
+        state.promote_focus = s_promote_focus;
+    }
     return state;
 }
 
@@ -171,7 +178,20 @@ page_actions::FocusMoveOutcome MoveFocus(int delta)
     bool detail = false;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        if (s_task_detail) {
+        if (s_promote) {
+            const int step = delta > 0 ? 1 : (delta < 0 ? -1 : 0);
+            int next = s_promote_focus + step;
+            if (next < 0) {
+                next = 0;
+            } else if (next > 1) {
+                next = 1;
+            }
+            result.handled = true;
+            result.play_navigation_cue = next != s_promote_focus;
+            result.apply_page_state = next != s_promote_focus;
+            s_promote_focus = next;
+            detail = true;
+        } else if (s_task_detail) {
             const int step = delta > 0 ? 1 : (delta < 0 ? -1 : 0);
             int next = s_task_detail_focus + step;
             if (next < 0) {
@@ -191,7 +211,17 @@ page_actions::FocusMoveOutcome MoveFocus(int delta)
                 return result;
             }
             new_focus_index = s_coordinator.focus().index();
+            if (s_coordinator.TakeTabChanged()) {
+                detail = true;
+                result.apply_page_state = false;
+                result.sync_footer_projection = false;
+            }
         }
+    }
+    if (detail && result.apply_page_state == false && result.handled &&
+        !s_promote && !s_task_detail) {
+        (void)SyncFromArchive(true);
+        return result;
     }
     if (detail) {
         return result;
@@ -206,11 +236,26 @@ todos_page_interactions::ActivateResult ActivateFocusedItem()
     todos_page_interactions::ActivateResult result = {};
     std::string close_id;
     bool complete = false;
+    bool send_promote = false;
+    std::string promote_id;
+    std::string promote_text;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        if (!s_task_detail) {
+        if (s_promote) {
+            result.handled = true;
+            result.play_activate_cue = true;
+            send_promote = s_promote_focus == 0;
+            if (send_promote) {
+                if (const TodosPageCoordinator::TimelineEntry* entry = s_coordinator.SelectedEntry()) {
+                    promote_id = entry->recording_id;
+                    promote_text = entry->item.body_text;
+                }
+            }
+            s_promote = false;
+            s_promote_focus = 0;
+        } else if (!s_task_detail) {
             return todos_page_interactions::HandlePrimaryActivate(s_coordinator);
-        }
+        } else {
         result.handled = true;
         result.play_activate_cue = true;
         complete = s_task_detail_focus == 0;
@@ -220,6 +265,14 @@ todos_page_interactions::ActivateResult ActivateFocusedItem()
             }
         }
         s_task_detail = false;
+        }
+    }
+    if (send_promote) {
+        if (!promote_id.empty() && !promote_text.empty()) {
+            todoist_service::RequestPromote(promote_id, promote_text);
+        }
+        (void)UpdateDisplayStateAndRequestRefresh(display_service::RefreshMode::kFull);
+        return result;
     }
     if (complete && !close_id.empty()) {
         todoist_service::EnqueueClose(close_id);
@@ -301,7 +354,14 @@ bool ExitActiveControl()
     bool closed_detail = false;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        if (s_task_detail) {
+        if (s_promote) {
+            s_promote = false;
+            s_promote_focus = 0;
+            exited = true;
+            closed_detail = true;
+        } else if (s_coordinator.ExitTabs()) {
+            exited = true;
+        } else if (s_task_detail) {
             s_task_detail = false;
             s_task_detail_focus = 0;
             exited = true;
@@ -367,6 +427,14 @@ bool ShowItemActionsModal()
         }
         modal.items.push_back({"View details"});
         s_item_actions.push_back(ItemAction::kViewDetails);
+        const bool can_promote =
+            !remote && entry->todoist_id.empty() && !entry->item.body_text.empty() &&
+            entry->item.body_text != "Audio only todo." &&
+            todoist_service::TodoistLinkState() != todoist_service::LinkState::kNotSetUp;
+        if (can_promote) {
+            modal.items.push_back({"Promote to Todoist"});
+            s_item_actions.push_back(ItemAction::kPromote);
+        }
         if (!remote) {
             modal.items.push_back({entry->follow_up ? "Remove follow-up" : "Follow up"});
             s_item_actions.push_back(ItemAction::kFollowUp);
@@ -452,6 +520,15 @@ bool HandleItemActionSelection(int selected_index)
         case ItemAction::kRefresh:
             todoist_service::RequestRefresh();
             break;
+        case ItemAction::kPromote: {
+            {
+                std::lock_guard<std::mutex> lock(s_mutex);
+                s_promote = true;
+                s_promote_focus = 0;
+            }
+            (void)UpdateDisplayStateAndRequestRefresh(display_service::RefreshMode::kFull);
+            break;
+        }
         case ItemAction::kComplete: {
             if (entry.recording_id.empty()) {
                 todoist_service::EnqueueClose(entry.todoist_id);
@@ -481,6 +558,28 @@ bool HandleItemActionSelection(int selected_index)
             break;
     }
     return true;
+}
+
+void ShowTodoistTab()
+{
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_coordinator.ShowTodoistTab();
+        s_promote = false;
+        s_task_detail = false;
+    }
+    (void)SyncFromArchive(true);
+}
+
+void ShowLocalTab()
+{
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_coordinator.ShowLocalTab();
+        s_promote = false;
+        s_task_detail = false;
+    }
+    (void)SyncFromArchive(true);
 }
 
 std::string ConsumePendingViewDetails()

@@ -5,6 +5,7 @@
 #include <string>
 
 #include "epaper_ui/button.h"
+#include "epaper_ui/segment_control.h"
 #include "render_utils.h"
 
 namespace epaper_ui {
@@ -34,10 +35,18 @@ int FooterTop(int portrait_height)
 
 struct Layout {
     UiRect heading = {};
+    UiRect tabs = {};
     UiRect timeline = {};
 };
 
-Layout BuildLayout(int portrait_width, int portrait_height)
+SegmentControlStyle TabStyle(int width)
+{
+    SegmentControlStyle style = {};
+    style.width = width;
+    return style;
+}
+
+Layout BuildLayout(int portrait_width, int portrait_height, const TodosPageState& state)
 {
     const int page_width = PageWidth(portrait_width);
     const int content_top = StatusBarHeight() + kContentTopGap;
@@ -45,7 +54,11 @@ Layout BuildLayout(int portrait_width, int portrait_height)
     Layout layout = {};
     layout.heading = {kMargin, content_top, page_width, LineHeight(kHeadingRole)};
 
-    const int timeline_top = layout.heading.bottom() + kHeadingTimelineGap;
+    int timeline_top = layout.heading.bottom() + kHeadingTimelineGap;
+    if (state.show_tabs) {
+        layout.tabs = SegmentControlBounds(kMargin, timeline_top, TabStyle(page_width));
+        timeline_top = layout.tabs.bottom() + kHeadingTimelineGap;
+    }
     const int footer_top = FooterTop(portrait_height);
     const int timeline_height = std::max(0, footer_top - kTimelineFooterGap - timeline_top);
     layout.timeline = {kMargin, timeline_top, page_width, timeline_height};
@@ -158,7 +171,10 @@ TodosTimelineHit HitTestTodosTimeline(int portrait_width,
     if (state.task_detail) {
         return {};
     }
-    const Layout layout = BuildLayout(portrait_width, portrait_height);
+    if (state.promote_confirm) {
+        return {};
+    }
+    const Layout layout = BuildLayout(portrait_width, portrait_height, state);
     if (layout.timeline.IsEmpty() || !layout.timeline.Contains(x, y)) {
         return {};
     }
@@ -198,12 +214,23 @@ void DrawTodosPage(uint8_t* framebuffer,
     DrawStatusBar(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
                   status_bar_state);
 
-    const Layout layout = BuildLayout(portrait_width, portrait_height);
+    const Layout layout = BuildLayout(portrait_width, portrait_height, state);
 
     if (!state.title_text.empty()) {
         DrawTypographyText(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
                            layout.heading.x, layout.heading.y, state.title_text, kHeadingRole,
                            design::color::kBlack);
+    }
+
+    if (state.show_tabs && !layout.tabs.IsEmpty()) {
+        SegmentControlState tabs = {};
+        tabs.labels = {"Todoist", "Todos", ""};
+        tabs.segment_count = 2;
+        tabs.selected_index = state.tab_index == 1 ? 1 : 0;
+        tabs.focused = state.tabs_focused;
+        tabs.active = state.tabs_active;
+        DrawSegmentControl(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
+                           layout.tabs.x, layout.tabs.y, tabs, TabStyle(layout.tabs.width));
     }
 
     if (state.task_detail) {
@@ -213,6 +240,44 @@ void DrawTodosPage(uint8_t* framebuffer,
         DrawTimelineList(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
                          layout.timeline.x, layout.timeline.y, state.timeline,
                          TimelineStyle(layout.timeline));
+    }
+
+    if (state.promote_confirm && !state.task_detail) {
+        const ListItemState* item = SelectedItem(state);
+        const std::string empty;
+        const std::string& body = item != nullptr ? item->body_text : empty;
+        const UiRect card = {32, 220, std::max(0, portrait_width - 64), 300};
+        FillRoundedPortraitRect(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
+                                {card.x + 6, card.y + 6, card.width, card.height}, 12,
+                                design::color::kBlack);
+        FillRoundedPortraitRect(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
+                                card, 12, design::color::kWhite);
+        DrawPortraitBorder(framebuffer, raw_width, raw_height, portrait_width, portrait_height, card,
+                           2, design::color::kBlack);
+        DrawTypographyText(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
+                           card.x + 16, card.y + 16, "Send to Todoist",
+                           design::TypographyRole::kHeadingH3, design::color::kBlack);
+        int text_y = card.y + 64;
+        const int text_width = std::max(0, card.width - 32);
+        const auto lines = TitleLines(body, text_width);
+        for (const std::string& line : lines) {
+            DrawTypographyText(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
+                               card.x + 16, text_y, line, kBodyRole, design::color::kBlack);
+            text_y += LineHeight(kBodyRole) + kBodyLineGap;
+        }
+        const int button_w = std::max(0, (card.width - 32 - kButtonGap) / 2);
+        const int button_y = card.bottom() - 16 - design::button::kHeight;
+        ButtonStyle send_style = {};
+        send_style.width = button_w;
+        send_style.variant = ButtonVariant::kPrimary;
+        ButtonStyle back_style = {};
+        back_style.width = button_w;
+        const bool send_focused = state.promote_focus == 0;
+        DrawButton(framebuffer, raw_width, raw_height, portrait_width, portrait_height, card.x + 16,
+                   button_y, {.label_text = "Send", .selected = send_focused}, send_style);
+        DrawButton(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
+                   card.x + 16 + button_w + kButtonGap, button_y,
+                   {.label_text = "Back", .selected = !send_focused}, back_style);
     }
 
     DrawGlobalFooter(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
