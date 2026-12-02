@@ -151,6 +151,8 @@ void GatherInputsLocked()
         in.has_storage_stats = storage_service::GetStorageStats(&in.storage_stats);
     }
     in.gemini = gemini_service::GetSnapshot().settings;
+    in.todoist = todoist_service::GetSettings();
+    in.todoist_error = todoist_service::GetStatus().last_error;
     in.time = timezone_service::GetSnapshot();
     {
         const epaper_ui::StatusBarState bar = status_bar_runtime::BuildState();

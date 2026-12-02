@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <ctime>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -14,6 +15,7 @@
 #include <unistd.h>
 
 #include "cJSON.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "followup_task_config.h"
@@ -271,6 +273,12 @@ std::string SerializeMetadata(const ArchiveMetadata& metadata)
     cJSON_AddBoolToObject(root, "completed", metadata.completed);
     cJSON_AddBoolToObject(root, "follow_up", metadata.follow_up);
     cJSON_AddBoolToObject(root, "follow_up_completed", metadata.follow_up_completed);
+    if (!metadata.request_id.empty()) {
+        cJSON_AddStringToObject(root, "request_id", metadata.request_id.c_str());
+    }
+    if (!metadata.todoist_id.empty()) {
+        cJSON_AddStringToObject(root, "todoist_id", metadata.todoist_id.c_str());
+    }
 
     char* raw = cJSON_PrintUnformatted(root);
     std::string json = raw != nullptr ? raw : "";
@@ -339,6 +347,14 @@ bool ParseMetadata(const std::string& json, ArchiveMetadata* metadata)
     parsed.follow_up = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "follow_up"));
     parsed.follow_up_completed =
         cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "follow_up_completed"));
+    cJSON* request_id = cJSON_GetObjectItemCaseSensitive(root, "request_id");
+    if (cJSON_IsString(request_id) && request_id->valuestring != nullptr) {
+        parsed.request_id = request_id->valuestring;
+    }
+    cJSON* todoist_id = cJSON_GetObjectItemCaseSensitive(root, "todoist_id");
+    if (cJSON_IsString(todoist_id) && todoist_id->valuestring != nullptr) {
+        parsed.todoist_id = todoist_id->valuestring;
+    }
 
     cJSON_Delete(root);
     *metadata = parsed;
@@ -585,6 +601,82 @@ void NotifyHandler()
     }
 }
 
+const char* JsonValue(const char* json, const char* key)
+{
+    char pattern[40] = {};
+    std::snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    const char* found = std::strstr(json, pattern);
+    if (found == nullptr) {
+        return nullptr;
+    }
+    const char* colon = std::strchr(found + std::strlen(pattern), ':');
+    return colon != nullptr ? colon + 1 : nullptr;
+}
+
+bool JsonValueTrue(const char* json, const char* key)
+{
+    const char* value = JsonValue(json, key);
+    if (value == nullptr) {
+        return false;
+    }
+    while (*value == ' ') {
+        ++value;
+    }
+    return std::strncmp(value, "true", 4) == 0;
+}
+
+void JsonValueString(const char* json, const char* key, char* out, size_t out_len)
+{
+    if (out == nullptr || out_len == 0) {
+        return;
+    }
+    out[0] = '\0';
+    const char* value = JsonValue(json, key);
+    if (value == nullptr) {
+        return;
+    }
+    while (*value == ' ') {
+        ++value;
+    }
+    if (*value != '"') {
+        return;
+    }
+    ++value;
+    size_t n = 0;
+    while (*value != '\0' && *value != '"' && n + 1 < out_len) {
+        out[n++] = *value++;
+    }
+    out[n] = '\0';
+}
+
+// One reused PSRAM buffer for the boot scan. Sidecar JSON is small, and a
+// std::string under the 2048-byte internal threshold would take DMA-capable RAM.
+char* ScanScratch()
+{
+    static char* scratch = nullptr;
+    if (scratch == nullptr) {
+        scratch = static_cast<char*>(
+            heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    }
+    return scratch;
+}
+
+bool ReadSidecar(const char* path, char* scratch, size_t cap)
+{
+    FILE* file = std::fopen(path, "rb");
+    if (file == nullptr) {
+        return false;
+    }
+    const size_t n = std::fread(scratch, 1, cap - 1, file);
+    const int extra = std::fgetc(file);
+    std::fclose(file);
+    if (extra != EOF) {
+        return false;
+    }
+    scratch[n] = '\0';
+    return true;
+}
+
 // Returns ESP_OK when the directory was counted fully (including the absent
 // case), or an error when the SD failed mid-read so a transient failure isn't
 // mistaken for an emptied archive.
@@ -600,6 +692,21 @@ esp_err_t ScanDirectoryInto(const std::string& directory, Snapshot* snapshot)
         return ESP_FAIL;
     }
 
+    char* scratch = ScanScratch();
+    if (scratch == nullptr) {
+        closedir(dir);
+        ESP_LOGW(kTag, "Scan scratch alloc failed");
+        return ESP_FAIL;
+    }
+
+    char today[11] = {};
+    const time_t now = time(nullptr);
+    struct tm local = {};
+    localtime_r(&now, &local);
+    if (local.tm_year + 1900 >= 2024) {
+        std::strftime(today, sizeof(today), "%Y-%m-%d", &local);
+    }
+
     esp_err_t status = ESP_OK;
     while (true) {
         errno = 0;
@@ -612,29 +719,50 @@ esp_err_t ScanDirectoryInto(const std::string& directory, Snapshot* snapshot)
             break;
         }
 
-        const std::string name = entry->d_name;
-        if (name.size() < 6 || name.compare(name.size() - 5, 5, ".json") != 0) {
+        const char* name = entry->d_name;
+        const size_t name_len = std::strlen(name);
+        if (name_len < 6 || std::strcmp(name + name_len - 5, ".json") != 0) {
             continue;
         }
 
-        std::string json;
-        if (!ReadTextFile(JoinPath(directory, name), &json)) {
-            ESP_LOGW(kTag, "Read failed for %s during scan", name.c_str());
+        char path[192] = {};
+        if (std::snprintf(path, sizeof(path), "%s/%s", directory.c_str(), name) >=
+            static_cast<int>(sizeof(path))) {
+            ESP_LOGW(kTag, "Scan path too long");
             status = ESP_FAIL;
             break;
         }
-        ArchiveMetadata metadata = {};
-        if (!ParseMetadata(json, &metadata)) {
+        if (!ReadSidecar(path, scratch, 4096)) {
+            ESP_LOGW(kTag, "Read failed for %s during scan", name);
+            status = ESP_FAIL;
+            break;
+        }
+        if (scratch[0] == '\0' || JsonValue(scratch, "recording_id") == nullptr) {
             continue;  // corrupt metadata; skip this entry
         }
 
+        char date[16] = {};
+        char tag[8] = {};
+        JsonValueString(scratch, "created_local_date", date, sizeof(date));
+        JsonValueString(scratch, "tag", tag, sizeof(tag));
+        const bool time_valid = JsonValueTrue(scratch, "time_valid");
+        const bool completed = JsonValueTrue(scratch, "completed");
+        const bool follow_up = JsonValueTrue(scratch, "follow_up");
+        const bool is_task = std::strcmp(tag, "task") == 0;
+
         snapshot->recording_count++;
-        if (metadata.follow_up) {
+        const bool created_today = today[0] != '\0' && time_valid && std::strcmp(date, today) == 0;
+        if (created_today && is_task) {
+            snapshot->tasks_created_today++;
+        } else if (created_today) {
+            snapshot->notes_created_today++;
+        }
+        if (follow_up) {
             snapshot->follow_up_recording_count++;
         }
-        if (IsTodoRecordingTag(metadata.tag)) {
+        if (is_task) {
             snapshot->todo_recording_count++;
-            if (metadata.completed) {
+            if (completed) {
                 snapshot->completed_todo_count++;
             } else {
                 snapshot->incomplete_todo_count++;
@@ -680,6 +808,9 @@ struct MutateContext {
     bool follow_up_completed = false;
     bool set_tag = false;
     RecordingTag tag = RecordingTag::kNote;
+    bool set_todoist = false;
+    std::string request_id;
+    std::string todoist_id;
     bool applied = false;
 };
 
@@ -711,6 +842,10 @@ esp_err_t MutateMetadataOnMountedFilesystem(const char* mount_point, void* conte
     }
     if (mutate->set_tag) {
         metadata.tag = mutate->tag;
+    }
+    if (mutate->set_todoist) {
+        metadata.request_id = mutate->request_id;
+        metadata.todoist_id = mutate->todoist_id;
     }
 
     const std::string updated = SerializeMetadata(metadata);
@@ -983,7 +1118,9 @@ bool SnapshotCountsEqual(const Snapshot& lhs, const Snapshot& rhs)
            lhs.todo_recording_count == rhs.todo_recording_count &&
            lhs.follow_up_recording_count == rhs.follow_up_recording_count &&
            lhs.completed_todo_count == rhs.completed_todo_count &&
-           lhs.incomplete_todo_count == rhs.incomplete_todo_count;
+           lhs.incomplete_todo_count == rhs.incomplete_todo_count &&
+           lhs.notes_created_today == rhs.notes_created_today &&
+           lhs.tasks_created_today == rhs.tasks_created_today;
 }
 
 bool LoadSnapshotFromNvs(Snapshot* out)
@@ -1063,9 +1200,27 @@ bool ScanAndApply(bool force_notify)
     return err == ESP_OK;
 }
 
+void LogTodayHeap(const char* where)
+{
+    ESP_LOGI(kTag,
+             "Today counter heap (%s): int_free=%u int_largest=%u dma_free=%u dma_largest=%u",
+             where,
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(
+                 heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)));
+}
+
 void RefreshWorkerTask(void*)
 {
+    ESP_LOGI(kTag, "Today counter start");
+    LogTodayHeap("start");
     (void)ScanAndApply(false);
+    const Snapshot snapshot = GetSnapshot();
+    ESP_LOGI(kTag, "Today counter end notes_today=%d tasks_today=%d",
+             snapshot.notes_created_today, snapshot.tasks_created_today);
+    LogTodayHeap("end");
     s_refresh_in_flight.store(false, std::memory_order_release);
     vTaskDelete(nullptr);
 }
@@ -1297,6 +1452,58 @@ bool UpdateRecordingTag(const std::string& recording_id, RecordingTag tag)
         // Re-aggregate so the tag move (e.g. Note -> Task) is reflected in the dashboard counts.
         (void)Refresh();
     }
+    return context.applied;
+}
+
+struct ReadMetadataContext {
+    const char* recording_id = nullptr;
+    RecordingMetadata* out = nullptr;
+    bool found = false;
+};
+
+esp_err_t ReadMetadataOnMountedFilesystem(const char* mount_point, void* raw)
+{
+    auto* read = static_cast<ReadMetadataContext*>(raw);
+    if (mount_point == nullptr || read == nullptr || read->recording_id == nullptr ||
+        read->out == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    std::string base_path;
+    if (!ResolveExistingBasePath(mount_point, read->recording_id, &base_path)) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    std::string json;
+    if (!ReadTextFile(base_path + ".json", &json) || !ParseMetadata(json, read->out)) {
+        return ESP_FAIL;
+    }
+    read->found = true;
+    return ESP_OK;
+}
+
+bool ReadRecordingMetadata(const std::string& recording_id, RecordingMetadata* out)
+{
+    if (recording_id.empty() || out == nullptr) {
+        return false;
+    }
+    ReadMetadataContext context = {};
+    context.recording_id = recording_id.c_str();
+    context.out = out;
+    (void)storage_service::RunWithMountedFilesystem(ReadMetadataOnMountedFilesystem, &context);
+    return context.found;
+}
+
+bool SetRecordingTodoistLink(const std::string& recording_id, const std::string& request_id,
+                             const std::string& todoist_id)
+{
+    if (recording_id.empty()) {
+        return false;
+    }
+    MutateContext context = {};
+    context.recording_id = recording_id.c_str();
+    context.set_todoist = true;
+    context.request_id = request_id;
+    context.todoist_id = todoist_id;
+    (void)storage_service::RunWithMountedFilesystem(MutateMetadataOnMountedFilesystem, &context);
     return context.applied;
 }
 

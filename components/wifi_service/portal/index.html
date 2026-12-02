@@ -10,6 +10,10 @@
   <body>
     <main role="main" aria-label="Followup Setup">
       <div id="followupLogo" class="followup-logo" aria-hidden="true"></div>
+      <p style="text-align:center;font-size:0.85rem;margin:0 0 1rem">
+        On Wi-Fi, open the device's address or its followup-xxxxxx.local name.
+        The Followup-XXXX setup network is only there when the device has not joined Wi-Fi.
+      </p>
 
       <div class="connected-components">
         <ui-network-status id="wifiStatusCard"></ui-network-status>
@@ -17,7 +21,7 @@
         <ui-bottom-sheet
           id="wifiSettingsSheet"
           title="WiFi Settings"
-          description="Scan for available networks and connect your Followup to WiFi."
+          description="On your Wi-Fi, this page is the device's address. The Followup setup network is only used when the device has not joined a network."
         >
           <ui-icon-button
             id="wifiSettingsCloseBtn"
@@ -162,6 +166,25 @@
             </ui-button>
         </ui-card>
 
+        <ui-card id="todoistCard" title="Todoist">
+            <ui-input
+              id="todoistUrlInput"
+              label="Relay URL"
+              placeholder="https://relay.example"
+              autocomplete="off"
+              inputmode="url"
+            ></ui-input>
+            <ui-input
+              id="todoistKeyInput"
+              label="Device key"
+              placeholder="Enter device key"
+              autocomplete="off"
+              inputmode="text"
+            ></ui-input>
+            <ui-button slot="footer" id="todoistSaveBtn" variant="primary">Save</ui-button>
+            <ui-button slot="footer" id="todoistTestBtn" variant="secondary">Test</ui-button>
+        </ui-card>
+
         <ui-card id="timezoneLocationCard" title="Time Configuration">
             <ui-select
               id="timezoneSelect"
@@ -218,6 +241,47 @@
       aria-label="Status notification"
     ></ui-toast>
 
+    <script>
+      const todoistUrlInput = document.getElementById('todoistUrlInput');
+      const todoistKeyInput = document.getElementById('todoistKeyInput');
+      const todoistSaveBtn = document.getElementById('todoistSaveBtn');
+      const todoistTestBtn = document.getElementById('todoistTestBtn');
+      async function loadTodoist() {
+        try {
+          const response = await fetch('/api/settings/todoist');
+          const data = await response.json();
+          if (todoistUrlInput) {
+            todoistUrlInput.value = data.url || '';
+          }
+          if (todoistKeyInput && data.has_key) {
+            todoistKeyInput.value = data.key_last4 ? '****' + data.key_last4 : '****';
+          }
+        } catch (error) {
+          console.error('Todoist settings load failed:', error);
+        }
+      }
+      if (todoistSaveBtn) {
+        todoistSaveBtn.addEventListener('click', async () => {
+          const body = { url: (todoistUrlInput.value || '').trim(), enabled: true };
+          const key = (todoistKeyInput.value || '').trim();
+          if (key && key.indexOf('****') !== 0) {
+            body.key = key;
+          }
+          await fetch('/api/settings/todoist', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          await loadTodoist();
+        });
+      }
+      if (todoistTestBtn) {
+        todoistTestBtn.addEventListener('click', async () => {
+          await fetch('/api/settings/todoist/test', { method: 'POST' });
+        });
+      }
+      loadTodoist();
+    </script>
     <script>
       const geminiModelInput = document.getElementById('geminiModelInput');
       const geminiModelSaveBtn = document.getElementById('geminiModelSaveBtn');

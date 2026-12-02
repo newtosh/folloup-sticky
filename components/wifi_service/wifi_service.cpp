@@ -76,7 +76,7 @@ constexpr int kScanStartAttempts = 5;
 constexpr uint32_t kScanStartRetryDelayMs = 100;
 constexpr size_t kMaxPortalPayloadLen = 512;
 constexpr uint32_t kTransitionTaskStackWords = 8192;
-constexpr UBaseType_t kTransitionQueueDepth = 4;
+constexpr UBaseType_t kTransitionQueueDepth = 8;
 constexpr uint32_t kCallbackTaskStackWords = 6144;
 constexpr size_t kMaxPendingCallbacks = 16;
 constexpr const char* kPortalApiScanUri = "/api/scan";
@@ -113,6 +113,9 @@ enum class TransitionRequest : uint8_t {
     kDisconnectStation,
     kStopWifi,
     kStartScan,
+    kStationGotIp,
+    kStationLost,
+    kScanFinished,
 };
 
 struct TransitionItem {
@@ -186,8 +189,17 @@ std::string s_current_ssid;
 std::string s_ip_address;
 std::string s_ap_ssid;
 std::string s_ap_url = kApUrl;
+char s_mdns_host[32] = {};
+char s_lan_url[40] = {};
 Credentials s_saved_credentials;
 KnownNetworkList* s_known = nullptr;
+bool s_known_loaded = false;
+uint32_t s_got_ip_addr = 0;
+bool s_got_ip_pending = false;
+uint8_t s_lost_reason = 0;
+bool s_lost_pending = false;
+uint8_t s_scan_status = 1;
+bool s_scan_event_pending = false;
 bool s_boot_known_scan = false;
 bool s_failover_pending = false;
 bool s_failover_used = false;
@@ -305,7 +317,8 @@ UiState BuildUiStateLocked()
         .ssid = s_current_ssid,
         .ip_address = s_ip_address,
         .ap_ssid = s_ap_ssid,
-        .ap_url = s_ap_url,
+        .ap_url = (s_connected && s_lan_url[0] != '\0') ? std::string(s_lan_url) : s_ap_url,
+        .mdns_host = s_mdns_host[0] != '\0' ? std::string(s_mdns_host) + ".local" : std::string(),
         .rssi = s_rssi,
     };
 }
@@ -541,6 +554,13 @@ bool PersistKnownList()
     bool have_legacy = false;
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
+        // A list that never loaded must not commit an empty blob. That erase is
+        // what made a saved network disappear across a restart or a Wi-Fi toggle.
+        if (list->count == 0 && !s_known_loaded) {
+            heap_caps_free(bytes);
+            ESP_LOGW(kTag, "Known-list save skipped; in-memory list was not loaded");
+            return false;
+        }
         if (!KnownNetworkListEncode(list, bytes, 512, &written)) {
             heap_caps_free(bytes);
             return false;
@@ -574,6 +594,9 @@ bool PersistKnownList()
     }
     nvs_close(handle);
     heap_caps_free(bytes);
+    if (ok) {
+        s_known_loaded = true;
+    }
     return ok;
 }
 
@@ -582,7 +605,9 @@ void ReloadSavedCredentials()
     KnownNetworkList* list = KnownList();
     nvs_handle_t handle = 0;
     if (list != nullptr && nvs_open(kNvsNamespace, NVS_READWRITE, &handle) == ESP_OK) {
-        if (!LoadKnownBlob(handle, list)) {
+        if (LoadKnownBlob(handle, list)) {
+            s_known_loaded = true;
+        } else {
             std::string legacy_ssid;
             std::string legacy_password;
             LoadString(handle, kSsidKey, &legacy_ssid);
@@ -590,12 +615,14 @@ void ReloadSavedCredentials()
             if (KnownNetworkListMigrateLegacy(list, legacy_ssid.c_str(),
                                               legacy_password.c_str())) {
                 if (StoreKnownBlob(handle, list) && nvs_commit(handle) == ESP_OK) {
+                    s_known_loaded = true;
                     ESP_LOGI(kTag, "Migrated the saved Wi-Fi network into the known list");
                 }
             }
         }
         nvs_close(handle);
     }
+    ESP_LOGI(kTag, "Known networks loaded: %d", list != nullptr ? list->count : 0);
 
     Credentials preferred = {};
     bool boot_scan = false;
@@ -727,6 +754,28 @@ void UpdateAccessPointIdentity()
     char url[32];
     std::snprintf(url, sizeof(url), "http://%u.%u.%u.%u", subnet.a, subnet.b, subnet.c, subnet.d);
     s_ap_url = url;
+    if (s_mdns_host[0] == '\0') {
+        uint8_t mac[6] = {};
+        esp_read_mac(mac, ESP_MAC_WIFI_STA);
+        std::snprintf(s_mdns_host, sizeof(s_mdns_host), "followup-%02x%02x%02x", mac[3], mac[4],
+                      mac[5]);
+    }
+}
+
+std::atomic<uint32_t> s_mdns_ip{0};
+std::atomic<bool> s_mdns_wanted{false};
+TaskHandle_t s_mdns_task = nullptr;
+
+void StartMdnsResponder();
+
+void EnsureMdns(uint32_t ip_nbo)
+{
+    if (s_mdns_host[0] == '\0') {
+        UpdateAccessPointIdentity();
+    }
+    s_mdns_ip.store(ip_nbo);
+    s_mdns_wanted.store(ip_nbo != 0);
+    StartMdnsResponder();
 }
 
 void StopCaptiveDns();  // defined below, near the captive-portal handlers
@@ -880,6 +929,7 @@ cJSON* BuildStatusJson(const UiState& ui_state, const ScanSnapshot* scan_snapsho
     cJSON_AddStringToObject(root, "ip_address", ui_state.ip_address.c_str());
     cJSON_AddStringToObject(root, "ap_ssid", ui_state.ap_ssid.c_str());
     cJSON_AddStringToObject(root, "ap_url", ui_state.ap_url.c_str());
+    cJSON_AddStringToObject(root, "mdns_host", ui_state.mdns_host.c_str());
     if (ui_state.access_point_mode) {
         const int64_t idle_s =
             (esp_timer_get_time() - s_ap_last_activity_us.load()) / (1000 * 1000);
@@ -931,7 +981,8 @@ esp_err_t RegisterRoute(httpd_handle_t server, const httpd_uri_t* handler)
 
 // --- Captive portal --------------------------------------------------------------------------
 // A minimal DNS server answers the OS connectivity-check names (captive_dns.h) with the AP IP
-// (kApSubnets, normally 192.168.71.1) and NXDOMAIN for everything else, and an httpd 404 handler 302-redirects any
+// (kApSubnets, normally 192.168.71.1) and NXDOMAIN for everything else. While the setup
+// AP is up, an httpd 404 handler 302-redirects any
 // unrecognised request (the OS connectivity probes) to the portal.
 // Together these make phones/laptops auto-pop the "Sign in to network" browser on join, instead of
 // the user having to type the IP.
@@ -1169,8 +1220,210 @@ void StopCaptiveDns()
     s_dns_wanted.store(false, std::memory_order_relaxed);
 }
 
+// Answers A queries for followup-xxxxxx.local. The IDF mDNS component is not in this
+// tree, so this is the whole responder: one UDP socket, one hostname, the station address.
+bool MdnsNameMatches(const uint8_t* msg, int len, int* name_end)
+{
+    if (s_mdns_host[0] == '\0' || len < 16) {
+        return false;
+    }
+    const char* host = s_mdns_host;
+    const size_t host_len = std::strlen(host);
+    int i = 12;
+    if (i >= len || msg[i] != host_len) {
+        return false;
+    }
+    ++i;
+    if (i + static_cast<int>(host_len) + 7 > len) {
+        return false;
+    }
+    if (std::memcmp(msg + i, host, host_len) != 0) {
+        return false;
+    }
+    i += static_cast<int>(host_len);
+    if (msg[i] != 5 || std::memcmp(msg + i + 1, "local", 5) != 0 || msg[i + 6] != 0) {
+        return false;
+    }
+    *name_end = i + 7;
+    return true;
+}
+
+int BuildMdnsAnswer(const uint8_t* query, int query_len, int name_end, uint32_t ip_nbo,
+                    uint8_t* out, int out_cap)
+{
+    if (name_end + 4 > query_len || name_end + 16 > out_cap) {
+        return 0;
+    }
+    const uint16_t qtype = static_cast<uint16_t>((query[name_end] << 8) | query[name_end + 1]);
+    if (qtype != 1 && qtype != 255) {
+        return 0;
+    }
+    const int question = name_end + 4;
+    if (question > out_cap - 16) {
+        return 0;
+    }
+    std::memcpy(out, query, static_cast<size_t>(question));
+    out[2] = 0x84;
+    out[3] = 0x00;
+    out[4] = 0;
+    out[5] = 1;
+    out[6] = 0;
+    out[7] = 1;
+    out[8] = 0;
+    out[9] = 0;
+    out[10] = 0;
+    out[11] = 0;
+    int n = question;
+    out[n++] = 0xC0;
+    out[n++] = 12;
+    out[n++] = 0;
+    out[n++] = 1;
+    out[n++] = 0x80;
+    out[n++] = 0x01;
+    out[n++] = 0;
+    out[n++] = 0;
+    out[n++] = 0;
+    out[n++] = 120;
+    out[n++] = 0;
+    out[n++] = 4;
+    std::memcpy(out + n, &ip_nbo, 4);
+    n += 4;
+    return n;
+}
+
+void MdnsTask(void*)
+{
+    uint8_t rx[512];
+    uint8_t tx[512];
+    int fd = -1;
+    uint32_t joined = 0;
+    for (;;) {
+        const bool wanted = s_mdns_wanted.load(std::memory_order_relaxed);
+        const uint32_t ip = s_mdns_ip.load(std::memory_order_relaxed);
+        if (!wanted || ip == 0) {
+            if (fd >= 0) {
+                close(fd);
+                fd = -1;
+                joined = 0;
+                ESP_LOGI(kTag, "mDNS stopped");
+            }
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+        if (fd < 0) {
+            fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            if (fd < 0) {
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+                continue;
+            }
+            int yes = 1;
+            (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+            sockaddr_in addr = {};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(5353);
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+                ESP_LOGW(kTag, "mDNS bind failed errno=%d", errno);
+                close(fd);
+                fd = -1;
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+                continue;
+            }
+            timeval tv = {};
+            tv.tv_sec = 1;
+            (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            ESP_LOGI(kTag, "mDNS listening for %s.local", s_mdns_host);
+        }
+        if (joined != ip) {
+            ip_mreq group = {};
+            group.imr_multiaddr.s_addr = htonl(0xE00000FB);  // 224.0.0.251
+            group.imr_interface.s_addr = ip;
+            if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &group, sizeof(group)) == 0) {
+                joined = ip;
+            }
+        }
+        sockaddr_in from = {};
+        socklen_t from_len = sizeof(from);
+        const int n = recvfrom(fd, rx, sizeof(rx), 0, reinterpret_cast<sockaddr*>(&from), &from_len);
+        if (n < 12) {
+            continue;
+        }
+        if ((rx[2] & 0x80) != 0) {
+            continue;  // already a response
+        }
+        int name_end = 0;
+        if (!MdnsNameMatches(rx, n, &name_end)) {
+            continue;
+        }
+        const int answer = BuildMdnsAnswer(rx, n, name_end, ip, tx, sizeof(tx));
+        if (answer <= 0) {
+            continue;
+        }
+        const uint16_t qclass =
+            static_cast<uint16_t>((rx[name_end + 2] << 8) | rx[name_end + 3]);
+        sockaddr_in dest = from;
+        if ((qclass & 0x8000) == 0) {
+            dest.sin_addr.s_addr = htonl(0xE00000FB);
+            dest.sin_port = htons(5353);
+        }
+        (void)sendto(fd, tx, answer, 0, reinterpret_cast<sockaddr*>(&dest), sizeof(dest));
+        ESP_LOGI(kTag, "mDNS answer %s.local", s_mdns_host);
+    }
+}
+
+void StartMdnsResponder()
+{
+    if (s_mdns_task != nullptr) {
+        xTaskNotifyGive(s_mdns_task);
+        return;
+    }
+    if (xTaskCreatePinnedToCoreWithCaps(MdnsTask, "mdns", 4096, nullptr, 4, &s_mdns_task,
+                                        tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
+        ESP_LOGI(kTag, "mDNS task started (stack 4096 B in PSRAM)");
+        return;
+    }
+    s_mdns_task = nullptr;
+    s_mdns_wanted.store(false);
+    ESP_LOGW(kTag, "mDNS task create failed");
+}
+
+bool IconRequest(const char* uri)
+{
+    return uri != nullptr &&
+           (std::strstr(uri, "favicon") != nullptr || std::strstr(uri, "apple-touch-icon") != nullptr);
+}
+
+esp_err_t SendNoContent(httpd_req_t* request, const char* type)
+{
+    httpd_resp_set_status(request, "204 No Content");
+    httpd_resp_set_hdr(request, "Connection", "close");
+    httpd_resp_set_type(request, type);
+    const esp_err_t err = httpd_resp_send(request, nullptr, 0);
+    if (err == ESP_OK) {
+        httpd_sess_trigger_close(request->handle, httpd_req_to_sockfd(request));
+    }
+    return err;
+}
+
 esp_err_t HandleCaptivePortalRedirect(httpd_req_t* request, httpd_err_code_t)
 {
+    // Icon probes must not become another copy of the 29 KB page, and they must not
+    // sit on a session. A 204 answers them and frees the socket.
+    if (request != nullptr && IconRequest(request->uri)) {
+        return SendNoContent(request, "image/png");
+    }
+    bool access_point = false;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        access_point = s_access_point_mode;
+    }
+    // On the LAN the portal is this server. Unknown paths are a plain 404, not a
+    // redirect to the setup AP address.
+    if (!access_point) {
+        httpd_resp_set_status(request, "404 Not Found");
+        httpd_resp_set_type(request, "text/plain");
+        return httpd_resp_send(request, "not found", HTTPD_RESP_USE_STRLEN);
+    }
     httpd_resp_set_status(request, "302 Found");
     const uint32_t ap_ip = s_ap_ip_addr.load(std::memory_order_relaxed);  // network order
     char location[32];  // httpd keeps the pointer until the send below
@@ -1212,13 +1465,19 @@ PortalAsset s_portal_js = {kIndexJsStart, kIndexJsEnd, kIndexJsGzStart, kIndexJs
 PortalAsset s_portal_css = {kIndexCssStart, kIndexCssEnd, kIndexCssGzStart, kIndexCssGzEnd,
                             "text/css; charset=utf-8", "public, max-age=86400", 0};
 
-bool RequestAcceptsGzip(httpd_req_t* request)
+bool RequestAcceptsGzip(httpd_req_t* request, bool* header_missing)
 {
+    if (header_missing != nullptr) {
+        *header_missing = false;
+    }
     char accept[96] = {};
     // A truncated value (ESP_ERR_HTTPD_RESULT_TRUNC) still holds the first 95 bytes.
     const esp_err_t err = httpd_req_get_hdr_value_str(request, "Accept-Encoding", accept,
                                                       sizeof(accept));
     if (err != ESP_OK && err != ESP_ERR_HTTPD_RESULT_TRUNC) {
+        if (header_missing != nullptr) {
+            *header_missing = true;
+        }
         return false;
     }
     for (char* c = accept; *c != '\0'; ++c) {
@@ -1229,7 +1488,14 @@ bool RequestAcceptsGzip(httpd_req_t* request)
 
 esp_err_t SendEmbeddedAsset(httpd_req_t* request, PortalAsset* asset)
 {
-    const bool gzip = RequestAcceptsGzip(request);
+    bool header_missing = false;
+    bool gzip = RequestAcceptsGzip(request, &header_missing);
+    // The setup page is precompressed. iOS often omits Accept-Encoding on the first
+    // captive load and still decodes Content-Encoding: gzip. An explicit header that
+    // does not list gzip gets the identity body.
+    if (!gzip && header_missing) {
+        gzip = true;
+    }
     const uint8_t* start = gzip ? asset->gzip_start : asset->identity_start;
     const uint8_t* end = gzip ? asset->gzip_end : asset->identity_end;
     const ssize_t length = end > start ? end - start : 0;
@@ -1261,11 +1527,33 @@ esp_err_t SendEmbeddedAsset(httpd_req_t* request, PortalAsset* asset)
     if (gzip) {
         httpd_resp_set_hdr(request, "Content-Encoding", "gzip");
     }
-    const esp_err_t err =
-        httpd_resp_send(request, reinterpret_cast<const char*>(start), length);
+    // One small chunk at a time. The socket override also caps each write at 1 KB and
+    // backs off on EAGAIN, so a 29 KB identity body is not pushed as one DMA burst.
+    constexpr size_t kChunk = 1024;
+    size_t sent = 0;
+    esp_err_t err = ESP_OK;
+    while (sent < static_cast<size_t>(length)) {
+        const size_t n = std::min(kChunk, static_cast<size_t>(length) - sent);
+        err = httpd_resp_send_chunk(request, reinterpret_cast<const char*>(start + sent), n);
+        if (err != ESP_OK) {
+            break;
+        }
+        sent += n;
+        if (sent < static_cast<size_t>(length)) {
+            vTaskDelay(1);
+        }
+    }
+    if (err == ESP_OK) {
+        err = httpd_resp_send_chunk(request, nullptr, 0);
+    }
     LogPortalRequest(request, 200, static_cast<size_t>(length), err,
                      gzip ? "enc=gzip" : "enc=identity");
     return err;
+}
+
+esp_err_t HandlePortalIcon(httpd_req_t* request)
+{
+    return SendNoContent(request, "image/png");
 }
 
 esp_err_t HandlePortalRoot(httpd_req_t* request)
@@ -1437,7 +1725,7 @@ void StartConfigPortal()
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     // Root + WiFi API (scan/configure/status/disconnect) + portal assets (index.js/index.css) plus
     // the timezone_service and gemini_service portal routes registered via the registrar below.
-    config.max_uri_handlers = 24;
+    config.max_uri_handlers = 32;
     // httpd only LRU-purges once its own session table is full, but it budgets
     // max_open_sockets + 3 against CONFIG_LWIP_MAX_SOCKETS without knowing about the captive DNS
     // socket or outbound HTTPS clients (Gemini). With the IDF default of 7 sessions and 10 lwIP
@@ -1446,25 +1734,23 @@ void StartConfigPortal()
     // script-less page. Keep kPortalSocketReserve sockets back for those other users.
     constexpr int kPortalSocketReserve = 4;  // captive DNS + outbound HTTPS clients + slack
     constexpr int kPortalSocketBudget = CONFIG_LWIP_MAX_SOCKETS - 3 - kPortalSocketReserve;
-    // The page is one inlined, gzipped document now, so a load needs one connection plus the
-    // page's API calls (Safari opens at most 6 per host). Every session that is sending holds
-    // up to CONFIG_LWIP_TCP_SND_BUF_DEFAULT of internal-RAM pbufs plus the Wi-Fi driver's DMA
-    // copies, so don't allow more parallel sessions than a page load can use. Staying below
-    // kPortalSocketBudget also keeps accept() clear of ENFILE, so LRU purge still fires.
-    constexpr int kPortalMaxSessions = std::min(7, kPortalSocketBudget);
-    static_assert(kPortalMaxSessions >= 4,
-                  "Raise CONFIG_LWIP_MAX_SOCKETS: the portal needs room for parallel page loads");
+    // iOS opens the page plus icon probes together. Two sessions is enough for one page
+    // load, and each session that is sending holds DMA pbufs. More than that is what
+    // starved lwIP on AP+STA.
+    constexpr int kPortalMaxSessions = 2;
+    static_assert(kPortalMaxSessions <= kPortalSocketBudget,
+                  "Raise CONFIG_LWIP_MAX_SOCKETS: the portal needs two sessions");
     config.max_open_sockets = kPortalMaxSessions;
-    // Sends don't use SO_SNDTIMEO any more: OnPortalSocketOpen routes each session through
-    // portal_net's non-blocking sender (MSS-sized writes, 10 ms yields, 6 s no-progress / 15 s
-    // overall limits, then a reset). This only bounds anything that bypasses the override.
+    // Sends don't use SO_SNDTIMEO: OnPortalSocketOpen routes each session through
+    // portal_net (1 KB writes, backoff on EAGAIN, 20 s no-progress / 30 s overall).
+    // This only bounds anything that bypasses the override.
     config.send_wait_timeout = 10;
     config.lru_purge_enable = true;
     config.open_fn = OnPortalSocketOpen;
     config.close_fn = OnPortalSocketClose;
 
     esp_err_t err = httpd_start(&s_portal_server, &config);
-    ESP_LOGI(kTag, "httpd_start port=%u max_open_sockets=%u lwip_max_sockets=%d -> %s",
+    ESP_LOGI(kTag, "httpd listening on 0.0.0.0:%u max_open_sockets=%u lwip_max_sockets=%d -> %s",
              config.server_port, config.max_open_sockets, CONFIG_LWIP_MAX_SOCKETS,
              esp_err_to_name(err));
     if (err != ESP_OK) {
@@ -1521,6 +1807,24 @@ void StartConfigPortal()
         .handler = HandlePortalIndexCss,
         .user_ctx = nullptr,
     };
+    httpd_uri_t favicon = {
+        .uri = "/favicon.ico",
+        .method = HTTP_GET,
+        .handler = HandlePortalIcon,
+        .user_ctx = nullptr,
+    };
+    httpd_uri_t touch_icon = {
+        .uri = "/apple-touch-icon.png",
+        .method = HTTP_GET,
+        .handler = HandlePortalIcon,
+        .user_ctx = nullptr,
+    };
+    httpd_uri_t touch_icon_pre = {
+        .uri = "/apple-touch-icon-precomposed.png",
+        .method = HTTP_GET,
+        .handler = HandlePortalIcon,
+        .user_ctx = nullptr,
+    };
 
     if (RegisterRoute(s_portal_server, &root) != ESP_OK ||
         RegisterRoute(s_portal_server, &scan) != ESP_OK ||
@@ -1529,15 +1833,25 @@ void StartConfigPortal()
         RegisterRoute(s_portal_server, &disconnect) != ESP_OK ||
         RegisterRoute(s_portal_server, &forget) != ESP_OK ||
         RegisterRoute(s_portal_server, &index_js) != ESP_OK ||
-        RegisterRoute(s_portal_server, &index_css) != ESP_OK) {
+        RegisterRoute(s_portal_server, &index_css) != ESP_OK ||
+        RegisterRoute(s_portal_server, &favicon) != ESP_OK ||
+        RegisterRoute(s_portal_server, &touch_icon) != ESP_OK ||
+        RegisterRoute(s_portal_server, &touch_icon_pre) != ESP_OK) {
         StopConfigPortal();
         return;
     }
 
-    // Make it a real captive portal: redirect any unrecognised request (OS connectivity probes,
-    // unknown hosts resolved to us by the DNS server below) to the portal root.
+    // Captive redirect only applies while the setup AP is up (the handler checks).
+    // Captive DNS is started with the AP, not merely because httpd is listening.
     httpd_register_err_handler(s_portal_server, HTTPD_404_NOT_FOUND, HandleCaptivePortalRedirect);
-    StartCaptiveDns();
+    bool access_point = false;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        access_point = s_access_point_mode;
+    }
+    if (access_point) {
+        StartCaptiveDns();
+    }
 
     PortalRouteRegistrar registrar = nullptr;
     void* context = nullptr;
@@ -1555,9 +1869,9 @@ void StartConfigPortal()
 }
 
 void HandleWifiEvent(int32_t event_id, void* event_data);
-void HandleIpEvent(int32_t event_id, void* event_data);
 void StartStationAttempt(bool allow_ap_fallback);
 void TransitionWorker(void*);
+bool QueueTransition(TransitionRequest request, const char* reason = nullptr);
 
 void OnWifiEvent(void* arg, esp_event_base_t base, int32_t event_id, void* event_data)
 {
@@ -1570,12 +1884,88 @@ void OnIpEvent(void* arg, esp_event_base_t base, int32_t event_id, void* event_d
 {
     (void)arg;
     (void)base;
-    HandleIpEvent(event_id, event_data);
+    // sys_evt has a 2304-byte stack. Copy the address and leave httpd, NVS, mDNS,
+    // and UI work to the Wi-Fi transition task.
+    if (event_id != IP_EVENT_STA_GOT_IP || event_data == nullptr) {
+        return;
+    }
+    const auto* event = static_cast<const ip_event_got_ip_t*>(event_data);
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        s_got_ip_addr = event->ip_info.ip.addr;
+        s_got_ip_pending = true;
+    }
+    (void)QueueTransition(TransitionRequest::kStationGotIp, "got-ip");
+}
+
+void InitializeStack();
+
+// Bring up the setup AP without dropping a station that is still trying to join.
+// Used after a connect timeout or when no known network is in range.
+void RaiseFallbackAp(const char* reason)
+{
+    if (IsConnected()) {
+        return;
+    }
+    bool enabled = false;
+    bool already = false;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        enabled = s_wifi_enabled;
+        already = s_access_point_mode;
+    }
+    if (!enabled || already) {
+        return;
+    }
+
+    InitializeStack();
+    UpdateAccessPointIdentity();
+    std::string ap_ssid;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        ap_ssid = s_ap_ssid;
+        s_access_point_mode = true;
+    }
+
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    const esp_err_t mode_err = esp_wifi_get_mode(&mode);
+    wifi_config_t ap_config = {};
+    ConfigureAccessPointConfig(ap_ssid, &ap_config);
+    esp_err_t err = ESP_OK;
+    if (mode_err == ESP_OK && mode == WIFI_MODE_STA) {
+        err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        if (err == ESP_OK) {
+            err = esp_wifi_set_config(WIFI_IF_AP, &ap_config);
+        }
+    } else if (mode_err != ESP_OK || mode == WIFI_MODE_NULL) {
+        err = esp_wifi_set_mode(WIFI_MODE_AP);
+        if (err == ESP_OK) {
+            err = esp_wifi_set_config(WIFI_IF_AP, &ap_config);
+            if (err == ESP_OK) {
+                err = esp_wifi_start();
+            }
+        }
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "Setup AP fallback failed (%s): %s", reason != nullptr ? reason : "",
+                 esp_err_to_name(err));
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        s_access_point_mode = false;
+        return;
+    }
+
+    StartConfigPortal();
+    s_ap_station_count.store(0);
+    TouchApActivity();
+    ESP_LOGI(kTag, "Portal fallback AP %s at %s (%s)", ap_ssid.c_str(), GetUiState().ap_url.c_str(),
+             reason != nullptr ? reason : "");
+    Notify(State::kAccessPointMode, ap_ssid);
 }
 
 void OnWifiConnectTimeout(void* arg)
 {
     (void)arg;
+    RaiseFallbackAp("connect-timeout");
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
         s_connect_timer_active = false;
@@ -1709,7 +2099,7 @@ void InitializeStack()
     s_stack_initialized = true;
 }
 
-bool QueueTransition(TransitionRequest request, const char* reason = nullptr)
+bool QueueTransition(TransitionRequest request, const char* reason)
 {
     if (s_transition_queue == nullptr) {
         return false;
@@ -1774,8 +2164,14 @@ void StopWifiNow()
         s_access_point_mode = false;
         s_current_ssid.clear();
         s_ip_address.clear();
+        s_lan_url[0] = '\0';
         s_rssi = 0;
+        // Saved networks stay in NVS and in s_known. Turning Wi-Fi off is not a forget.
     }
+    s_mdns_ip.store(0);
+    s_mdns_wanted.store(false);
+    ESP_LOGI(kTag, "Wi-Fi stopped; keeping %d known network(s)",
+             s_known != nullptr ? s_known->count : 0);
 
     if (s_stack_initialized) {
         esp_err_t err = esp_wifi_stop();
@@ -1811,7 +2207,13 @@ void EnterAccessPointModeNow()
         std::lock_guard<std::mutex> lock(s_state_mutex);
         credentials = ResolveStationCredentialsLocked();
     }
-    if (credentials.valid()) {
+    const bool force_ap = s_transition_reason != nullptr &&
+                          (std::strcmp(s_transition_reason, "user-ap-on") == 0 ||
+                           std::strcmp(s_transition_reason, "gemini-restore") == 0 ||
+                           std::strcmp(s_transition_reason, "connect-timeout") == 0 ||
+                           std::strcmp(s_transition_reason, "no-known-network") == 0 ||
+                           std::strcmp(s_transition_reason, "reconnect-exhausted") == 0);
+    if (credentials.valid() && !force_ap) {
         StartStationAttempt(false);
         return;
     }
@@ -1997,7 +2399,9 @@ void StartStationAttempt(bool allow_ap_fallback)
     }
 
     if (!access_point_mode) {
-        StopConfigPortal();
+        // Keep httpd. The LAN portal binds 0.0.0.0 and must answer after this
+        // station connects. Only the captive DNS belongs to the setup AP.
+        StopCaptiveDns();
     }
     CheckOrAbort(esp_timer_stop(s_connect_timer), "esp_timer_stop");
     {
@@ -2257,6 +2661,17 @@ bool ToggleAccessPointInPlace(bool enable)
 
     esp_err_t err = ESP_OK;
     if (enable) {
+        const bool restore_ap = s_transition_reason != nullptr &&
+                                (std::strcmp(s_transition_reason, "gemini-restore") == 0 ||
+                                 std::strcmp(s_transition_reason, "light-sleep") == 0);
+        if (IsConnected() && !restore_ap) {
+            ESP_LOGI(kTag, "In-place AP skipped; portal stays on the LAN");
+            s_swallow_sta_disconnect.store(0);
+            std::lock_guard<std::mutex> lock(s_state_mutex);
+            s_suppress_disconnect_event = false;
+            s_access_point_mode = false;
+            return true;
+        }
         UpdateAccessPointIdentity();
         {
             std::lock_guard<std::mutex> lock(s_state_mutex);
@@ -2274,7 +2689,7 @@ bool ToggleAccessPointInPlace(bool enable)
             }
         }
     } else {
-        StopConfigPortal();
+        StopCaptiveDns();
         if (before != WIFI_MODE_STA) {
             err = esp_wifi_set_mode(WIFI_MODE_STA);
         }
@@ -2310,6 +2725,10 @@ bool ToggleAccessPointInPlace(bool enable)
     }
     return true;
 }
+
+void ApplyStationLost();
+void HandleIpEventFromWorker();
+void HandleScanDoneEvent();
 
 void HandleTransitionRequest(TransitionRequest request)
 {
@@ -2347,6 +2766,15 @@ void HandleTransitionRequest(TransitionRequest request)
             break;
         case TransitionRequest::kStopWifi:
             StopWifiNow();
+            break;
+        case TransitionRequest::kStationGotIp:
+            HandleIpEventFromWorker();
+            break;
+        case TransitionRequest::kStationLost:
+            ApplyStationLost();
+            break;
+        case TransitionRequest::kScanFinished:
+            HandleScanDoneEvent();
             break;
     }
 }
@@ -2399,8 +2827,9 @@ void ConsiderKnownFailover(bool scan_ok)
             s_reconnect_suspended = true;
             s_reconnecting = false;
         }
-        ESP_LOGW(kTag, "No other known network in range; reconnect standing down");
+        ESP_LOGW(kTag, "No other known network in range; setup AP is the fallback");
         Notify(State::kDisconnected, "RECONNECT_EXHAUSTED");
+        RaiseFallbackAp("no-known-network");
         return;
     }
     Credentials next = {};
@@ -2425,13 +2854,21 @@ void ConsiderKnownFailover(bool scan_ok)
     }
 }
 
-void HandleScanDoneEvent(void* event_data)
+void HandleScanDoneEvent()
 {
+    uint8_t scan_status = 1;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        if (!s_scan_event_pending) {
+            return;
+        }
+        s_scan_event_pending = false;
+        scan_status = s_scan_status;
+    }
     if (s_scan_timeout_timer != nullptr) {
         CheckOrAbort(esp_timer_stop(s_scan_timeout_timer), "esp_timer_stop");
     }
 
-    auto* event = static_cast<wifi_event_sta_scan_done_t*>(event_data);
     uint16_t ap_count = 0;
     esp_err_t status = esp_wifi_scan_get_ap_num(&ap_count);
     if (status != ESP_OK) {
@@ -2478,7 +2915,7 @@ void HandleScanDoneEvent(void* event_data)
         });
     }
 
-    const bool success = event != nullptr && event->status == 0;
+    const bool success = scan_status == 0;
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
         s_scan_snapshot.state = success ? ScanState::kComplete : ScanState::kFailed;
@@ -2586,7 +3023,13 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
     }
 
     if (event_id == WIFI_EVENT_SCAN_DONE) {
-        HandleScanDoneEvent(event_data);
+        const auto* event = static_cast<const wifi_event_sta_scan_done_t*>(event_data);
+        {
+            std::lock_guard<std::mutex> lock(s_state_mutex);
+            s_scan_status = event != nullptr ? static_cast<uint8_t>(event->status) : 1;
+            s_scan_event_pending = true;
+        }
+        (void)QueueTransition(TransitionRequest::kScanFinished, "scan-done");
         return;
     }
 
@@ -2596,24 +3039,47 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
             ESP_LOGI(kTag, "STA disconnect during AP toggle ignored; link still associated");
             return;
         }
+        {
+            std::lock_guard<std::mutex> lock(s_state_mutex);
+            s_lost_reason = event != nullptr ? event->reason : 0;
+            s_lost_pending = true;
+        }
+        (void)QueueTransition(TransitionRequest::kStationLost, "sta-disc");
+        return;
+    }
+}
+
+void ApplyStationLost()
+{
         bool suppress = false;
         bool should_reconnect = false;
         bool attempts_exhausted = false;
         int attempt = 0;
+        uint8_t lost_reason = 0;
         std::string reconnect_ssid;
+        {
+            std::lock_guard<std::mutex> lock(s_state_mutex);
+            if (!s_lost_pending) {
+                return;
+            }
+            s_lost_pending = false;
+            lost_reason = s_lost_reason;
+        }
         {
             std::lock_guard<std::mutex> lock(s_state_mutex);
             suppress = s_suppress_disconnect_event;
             if (!suppress) {
                 s_connected = false;
                 s_ip_address.clear();
+                s_lan_url[0] = '\0';
                 s_rssi = 0;
+                s_mdns_ip.store(0);
+                s_mdns_wanted.store(false);
                 const Credentials credentials = ResolveStationCredentialsLocked();
                 const bool eligible = s_wifi_enabled && credentials.valid() &&
                                       !s_reconnecting && !s_reconnect_suspended;
                 if (eligible && s_reconnect_attempts >= kMaxReconnectAttempts) {
-                    // One look for another known network, then the existing stand-down.
-                    // The AP stays off either way.
+                    // One look for another known network, then the setup AP.
                     const bool can_failover = !s_failover_used && s_known != nullptr &&
                                               s_known->count > 1;
                     if (can_failover) {
@@ -2639,16 +3105,14 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
 
         if (!suppress) {
             Notify(State::kDisconnected,
-                   attempts_exhausted
-                       ? "RECONNECT_EXHAUSTED"
-                       : (event != nullptr ? DisconnectReasonToString(event->reason)
-                                           : "DISCONNECTED"));
+                   attempts_exhausted ? "RECONNECT_EXHAUSTED"
+                                      : DisconnectReasonToString(lost_reason));
             if (attempts_exhausted) {
                 ESP_LOGW(kTag,
-                         "Wi-Fi reconnect gave up after %d attempts to ssid=%s; waiting "
-                         "for a scan, connect or Wi-Fi toggle",
+                         "Wi-Fi reconnect gave up after %d attempts to ssid=%s; setup AP is the fallback",
                          kMaxReconnectAttempts,
                          reconnect_ssid.empty() ? "<unknown>" : reconnect_ssid.c_str());
+                RaiseFallbackAp("reconnect-exhausted");
             } else if (should_reconnect) {
                 ESP_LOGI(kTag,
                          "Wi-Fi disconnected; scheduling reconnect %d/%d to ssid=%s",
@@ -2671,18 +3135,23 @@ void HandleWifiEvent(int32_t event_id, void* event_data)
                 }
             }
         }
-    }
 }
 
-void HandleIpEvent(int32_t event_id, void* event_data)
+void HandleIpEventFromWorker()
 {
-    if (event_id != IP_EVENT_STA_GOT_IP || event_data == nullptr) {
-        return;
+    uint32_t addr = 0;
+    {
+        std::lock_guard<std::mutex> lock(s_state_mutex);
+        if (!s_got_ip_pending) {
+            return;
+        }
+        s_got_ip_pending = false;
+        addr = s_got_ip_addr;
     }
-
-    auto* event = static_cast<ip_event_got_ip_t*>(event_data);
+    esp_ip4_addr_t ip = {};
+    ip.addr = addr;
     char ip_address[32] = {};
-    std::snprintf(ip_address, sizeof(ip_address), IPSTR, IP2STR(&event->ip_info.ip));
+    std::snprintf(ip_address, sizeof(ip_address), IPSTR, IP2STR(&ip));
 
     int rssi = 0;
     wifi_ap_record_t ap_info = {};
@@ -2728,10 +3197,24 @@ void HandleIpEvent(int32_t event_id, void* event_data)
     }
 
     bool hold_ap = false;
+    bool ap_up = false;
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
+        ap_up = s_access_point_mode;
         hold_ap = s_hold_ap_after_connect && s_access_point_mode;
         s_hold_ap_after_connect = false;
+        std::snprintf(s_lan_url, sizeof(s_lan_url), "http://%s", ip_address);
+    }
+    EnsureMdns(addr);
+    StartConfigPortal();
+    const bool portal_busy = ap_up && (hold_ap || IsAccessPointInUse());
+    if (ap_up && !portal_busy) {
+        ESP_LOGI(kTag, "STA joined %s; dropping setup AP (portal stays on %s and http://%s.local)",
+                 ip_address, s_lan_url, s_mdns_host);
+        SetAccessPointEnabled(false, "sta-joined");
+    } else {
+        ESP_LOGI(kTag, "Portal on LAN %s and http://%s.local%s", s_lan_url, s_mdns_host,
+                 portal_busy ? " (setup AP held for the phone)" : "");
     }
     if (hold_ap && s_portal_hold_timer != nullptr) {
         esp_timer_stop(s_portal_hold_timer);
@@ -2945,6 +3428,13 @@ void SetAccessPointEnabled(bool enabled, const char* reason)
     const char* why = reason != nullptr && reason[0] != '\0'
                           ? reason
                           : (enabled ? "user-ap-on" : "user-ap-off");
+    if (enabled && IsConnected() && std::strcmp(why, "gemini-restore") != 0) {
+        const UiState state = GetUiState();
+        ESP_LOGI(kTag, "AP not started; portal is on the LAN at %s (%s)",
+                 state.ap_url.empty() ? state.ip_address.c_str() : state.ap_url.c_str(),
+                 state.mdns_host.c_str());
+        return;
+    }
     if (enabled && std::strcmp(why, "gemini-restore") != 0) {
         s_block_ap_auto_restore.store(false);
         if (s_portal_hold_timer != nullptr) {

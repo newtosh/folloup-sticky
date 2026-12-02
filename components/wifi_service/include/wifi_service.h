@@ -54,6 +54,8 @@ struct UiState {
     std::string ip_address;
     std::string ap_ssid;
     std::string ap_url;
+    // "followup-a4dfb0.local" once Wi-Fi has started. Empty before that.
+    std::string mdns_host;
     int rssi = 0;
 };
 

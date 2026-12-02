@@ -30,6 +30,7 @@
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "gemini_service.h"
+#include "todoist_service.h"
 #include "log_capture.h"
 #include "imu_service.h"
 #include "input_focus_runtime.h"
@@ -184,7 +185,7 @@ footer_runtime::LayoutState FooterLayoutForScreen(display_service::ScreenId scre
     footer_runtime::LayoutState layout = {};
     layout.visible = true;
     // Footer order left -> right: Home, Todos, Sticky, Settings, Mute (global_footer.cpp).
-    // Time and Wi-Fi moved into Settings (Time & sleep, Wi-Fi & AP); Notes stays on the Home menu.
+    // Time and Wi-Fi moved into Settings (Time & sleep, Wi-Fi); Notes stays on the Home menu.
     // Home button is always visible, including on the home screen itself (tapping it
     // there does a full-screen refresh via HandleFooterActivate -> ShowHomeScreen(kFull)).
     layout.show_home = true;
@@ -350,6 +351,7 @@ esp_err_t ShowTodosScreen(display_service::RefreshMode refresh_mode)
         ESP_LOGW(kTag, "Footer sync before todos screen failed: %s", esp_err_to_name(footer_err));
     }
     // Build the timeline from the archive (SD read) before showing.
+    todoist_service::RequestRefreshIfStale();
     const esp_err_t sync_err = todos_page_runtime::SyncFromArchive(false);
     if (sync_err != ESP_OK && sync_err != ESP_ERR_INVALID_STATE) {
         ESP_LOGW(kTag, "Todos page sync before show failed: %s", esp_err_to_name(sync_err));
@@ -1214,6 +1216,7 @@ void RegisterWifiBackendRoutes(httpd_handle_t server, void*)
 {
     timezone_service::RegisterPortalRoutes(server);
     gemini_service::RegisterPortalRoutes(server);
+    todoist_service::RegisterPortalRoutes(server);
     log_capture::RegisterPortalRoutes(server);
 }
 
@@ -1281,6 +1284,8 @@ void HandleWifiEvent(const wifi_service::Event& event, void*)
              event.ui_state.ap_url.empty() ? "<none>" : event.ui_state.ap_url.c_str(),
              event.ui_state.rssi);
     timezone_service::SetNetworkConnected(event.ui_state.connected);
+    todoist_service::SetPortalActive(event.ui_state.access_point_mode);
+    todoist_service::SetNetworkUp(event.ui_state.connected);
     gemini_service::SetNetworkState(event.ui_state.connected,
                                     event.ui_state.access_point_mode);
 
@@ -1308,7 +1313,7 @@ void HandleWifiEvent(const wifi_service::Event& event, void*)
 
 // Up one page level from `screen`; shared by ACTION double-click, FN double-click, and the
 // on-screen back chevrons.
-// Settings sub-page -> Settings root; Wi-Fi network -> Settings > Wi-Fi & AP; Time setting ->
+// Settings sub-page -> Settings root; Wi-Fi network -> Settings > Wi-Fi; Time setting ->
 // Settings > Time & sleep; Details -> the list it came from; tutorial opened from Settings ->
 // Settings > About & help; everything else (Settings root included) -> Home.
 void ShowParentScreen(display_service::ScreenId screen, const char* source)
@@ -1323,7 +1328,7 @@ void ShowParentScreen(display_service::ScreenId screen, const char* source)
         settings_page_runtime::RequestSection(SettingsSection::kAbout, SettingsAction::kShowTutorial);
         err = ShowSettingsScreen(display_service::RefreshMode::kFull);
     } else if (screen == display_service::ScreenId::kWifi) {
-        ESP_LOGI(kTag, "%s: Wi-Fi network -> Settings > Wi-Fi & AP", source);
+        ESP_LOGI(kTag, "%s: Wi-Fi network -> Settings > Wi-Fi", source);
         settings_page_runtime::RequestSection(SettingsSection::kConnect,
                                               SettingsAction::kOpenWifiNetwork);
         err = ShowSettingsScreen(display_service::RefreshMode::kFull);
@@ -1821,6 +1826,7 @@ void DecorateStatusJson(cJSON* root, void*)
     cJSON_AddNumberToObject(root, "gemini_last_error_http", failure.http_status);
     cJSON_AddNumberToObject(root, "gemini_last_error_ms", failure.at_ms);
     cJSON_AddNumberToObject(root, "gemini_error_count", failure.count);
+    todoist_service::AppendStatusJson(root);
 
     const power_service::PmicPowerReason reason = power_service::GetPmicPowerReason();
     cJSON* pmic = cJSON_AddObjectToObject(root, "pmic");
@@ -1922,6 +1928,25 @@ void InitTimezoneService()
     }
 }
 
+void HandleTodoistEvent(const todoist_service::Event& event, void*)
+{
+    if (event.test_finished && !event.message.empty()) {
+        epaper_ui::ToastState toast = {};
+        toast.visible = true;
+        toast.body_text = event.message;
+        (void)overlay_runtime::ShowToastForDuration(toast, 2500);
+    }
+    if (event.inbox_changed && ScreenActiveForRefresh(display_service::ScreenId::kTodos)) {
+        (void)todos_page_runtime::SyncFromArchive(true);
+    }
+    if (event.inbox_changed && ScreenActiveForRefresh(display_service::ScreenId::kHome)) {
+        (void)dashboard_page_runtime::SyncFromService(true);
+    }
+    if (ScreenActiveForRefresh(display_service::ScreenId::kSettings)) {
+        (void)SyncSettingsPageState(true);
+    }
+}
+
 void HandleRecordingArchiveEvent(const recording_archive_service::Event&, void*)
 {
     const bool home_active = ScreenActiveForRefresh(display_service::ScreenId::kHome);
@@ -1968,6 +1993,12 @@ void InitRecordingArchiveService()
 {
     recording_archive_service::SetEventHandler(HandleRecordingArchiveEvent, nullptr);
     recording_archive_service::Init();
+}
+
+void InitTodoistService()
+{
+    todoist_service::SetEventHandler(HandleTodoistEvent, nullptr);
+    todoist_service::Init();
 }
 
 void InitGeminiService()
@@ -2143,6 +2174,7 @@ void Run()
     InitTimezoneService();
     InitRecordingArchiveService();
     InitGeminiService();
+    InitTodoistService();
     InitWifiService();
     wifi_service::SetStatusJsonDecorator(&DecorateStatusJson, nullptr);
     InitRecordingService();
@@ -2170,6 +2202,9 @@ void Run()
                  esp_err_to_name(initial_err));
     }
     s_startup_complete.store(true, std::memory_order_relaxed);
+    // After the first screen is requested. This must not run during init: a
+    // storage notify from that read re-enters settings, which takes the Todoist lock.
+    todoist_service::LoadDiskAsync();
     // Wi-Fi is up but not associated yet, so the large internal hole still
     // exists. Take the TLS record buffer before a BA session splits it.
     gemini_service::ReserveTlsRecordBuffer();

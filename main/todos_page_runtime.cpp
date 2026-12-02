@@ -11,6 +11,7 @@
 #include "overlay_runtime.h"
 #include "page_navigation/page_focus_projection.h"
 #include "recording_archive_service.h"
+#include "todoist_service.h"
 #include "todos_page_coordinator.h"
 #include "ui_refresh_runtime.h"
 
@@ -26,6 +27,7 @@ enum class ItemAction : uint8_t {
     kViewDetails,
     kFollowUp,
     kComplete,
+    kRefresh,
     kDelete,
     kClose,
 };
@@ -36,6 +38,7 @@ struct SelectedEntrySnapshot {
     bool valid = false;
     std::string recording_id = {};
     std::string recording_path = {};
+    std::string todoist_id = {};
     bool follow_up = false;
     bool follow_up_completed = false;
     bool completed = false;
@@ -49,6 +52,8 @@ bool s_item_actions_pending = false;
 SelectedEntrySnapshot s_item_actions_entry = {};
 std::vector<ItemAction> s_item_actions = {};
 std::string s_pending_view_details_id = {};
+bool s_task_detail = false;
+int s_task_detail_focus = 0;
 
 void AdvanceInteractionGenerationLocked()
 {
@@ -104,7 +109,13 @@ page_navigation::NavigationItemRole FooterRoleForFooterItem(footer_runtime::Foot
 
 epaper_ui::TodosPageState BuildStateLocked()
 {
-    return s_coordinator.BuildState();
+    epaper_ui::TodosPageState state = s_coordinator.BuildState();
+    if (s_task_detail) {
+        state.task_detail = true;
+        state.task_detail_focus = s_task_detail_focus;
+        state.title_text = "Task";
+    }
+    return state;
 }
 
 footer_runtime::ProjectionState BuildFooterProjectionStateLocked()
@@ -157,14 +168,33 @@ page_actions::FocusMoveOutcome MoveFocus(int delta)
     page_actions::FocusMoveOutcome result = {};
     int old_focus_index = -1;
     int new_focus_index = -1;
+    bool detail = false;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        old_focus_index = s_coordinator.focus().index();
-        result = todos_page_interactions::HandleMoveFocus(s_coordinator, delta);
-        if (!result.handled) {
-            return result;
+        if (s_task_detail) {
+            const int step = delta > 0 ? 1 : (delta < 0 ? -1 : 0);
+            int next = s_task_detail_focus + step;
+            if (next < 0) {
+                next = 0;
+            } else if (next > 1) {
+                next = 1;
+            }
+            result.handled = true;
+            result.play_navigation_cue = next != s_task_detail_focus;
+            result.apply_page_state = next != s_task_detail_focus;
+            s_task_detail_focus = next;
+            detail = true;
+        } else {
+            old_focus_index = s_coordinator.focus().index();
+            result = todos_page_interactions::HandleMoveFocus(s_coordinator, delta);
+            if (!result.handled) {
+                return result;
+            }
+            new_focus_index = s_coordinator.focus().index();
         }
-        new_focus_index = s_coordinator.focus().index();
+    }
+    if (detail) {
+        return result;
     }
     result.sync_footer_projection =
         FooterProjectionChangedForFocusIndexes(old_focus_index, new_focus_index);
@@ -173,8 +203,30 @@ page_actions::FocusMoveOutcome MoveFocus(int delta)
 
 todos_page_interactions::ActivateResult ActivateFocusedItem()
 {
-    std::lock_guard<std::mutex> lock(s_mutex);
-    return todos_page_interactions::HandlePrimaryActivate(s_coordinator);
+    todos_page_interactions::ActivateResult result = {};
+    std::string close_id;
+    bool complete = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (!s_task_detail) {
+            return todos_page_interactions::HandlePrimaryActivate(s_coordinator);
+        }
+        result.handled = true;
+        result.play_activate_cue = true;
+        complete = s_task_detail_focus == 0;
+        if (complete) {
+            if (const TodosPageCoordinator::TimelineEntry* entry = s_coordinator.SelectedEntry()) {
+                close_id = entry->todoist_id;
+            }
+        }
+        s_task_detail = false;
+    }
+    if (complete && !close_id.empty()) {
+        todoist_service::EnqueueClose(close_id);
+        (void)SyncFromArchive(false);
+    }
+    (void)UpdateDisplayStateAndRequestRefresh(display_service::RefreshMode::kFull);
+    return result;
 }
 
 footer_runtime::ProjectionState BuildFooterProjectionState()
@@ -217,6 +269,8 @@ void ResetFocus()
     footer_runtime::ProjectionState projection = {};
     {
         std::lock_guard<std::mutex> lock(s_mutex);
+        s_task_detail = false;
+        s_task_detail_focus = 0;
         AdvanceInteractionGenerationLocked();
         projection = BuildFooterProjectionStateLocked();
     }
@@ -244,12 +298,22 @@ esp_err_t SyncFromArchive(bool request_refresh_if_active)
 bool ExitActiveControl()
 {
     bool exited = false;
+    bool closed_detail = false;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        exited = s_coordinator.ExitItemList();
+        if (s_task_detail) {
+            s_task_detail = false;
+            s_task_detail_focus = 0;
+            exited = true;
+            closed_detail = true;
+        } else {
+            exited = s_coordinator.ExitItemList();
+        }
     }
     if (exited) {
-        (void)UpdateDisplayStateAndRequestRefresh(display_service::RefreshMode::kPartial);
+        (void)UpdateDisplayStateAndRequestRefresh(closed_detail
+                                                      ? display_service::RefreshMode::kFull
+                                                      : display_service::RefreshMode::kPartial);
     }
     return exited;
 }
@@ -286,26 +350,40 @@ bool ShowItemActionsModal()
             .valid = true,
             .recording_id = entry->recording_id,
             .recording_path = entry->recording_path,
+            .todoist_id = entry->todoist_id,
             .follow_up = entry->follow_up,
             .follow_up_completed = entry->follow_up_completed,
             .completed = entry->completed,
         };
         s_item_actions.clear();
         modal.title_text = "Todo";
+        const bool remote = entry->recording_id.empty() && !entry->todoist_id.empty();
+        const bool refresh = todoist_service::GetSettings().enabled;
         // Only offered when the row actually has audio on the card; a transcript-only
         // entry would otherwise show an action that silently does nothing.
-        if (!entry->recording_path.empty()) {
+        if (!remote && !entry->recording_path.empty()) {
             modal.items.push_back({"Play recording"});
             s_item_actions.push_back(ItemAction::kPlayRecording);
         }
         modal.items.push_back({"View details"});
         s_item_actions.push_back(ItemAction::kViewDetails);
-        modal.items.push_back({entry->follow_up ? "Remove follow-up" : "Follow up"});
-        s_item_actions.push_back(ItemAction::kFollowUp);
-        modal.items.push_back({entry->completed ? "Mark incomplete" : "Complete"});
-        s_item_actions.push_back(ItemAction::kComplete);
-        modal.items.push_back({"Delete"});
-        s_item_actions.push_back(ItemAction::kDelete);
+        if (!remote) {
+            modal.items.push_back({entry->follow_up ? "Remove follow-up" : "Follow up"});
+            s_item_actions.push_back(ItemAction::kFollowUp);
+        }
+        if (!remote || !entry->completed) {
+            modal.items.push_back({entry->completed ? "Mark incomplete" : "Complete"});
+            s_item_actions.push_back(ItemAction::kComplete);
+        }
+        if (!remote) {
+            modal.items.push_back({"Delete"});
+            s_item_actions.push_back(ItemAction::kDelete);
+        }
+        // Remote order is View details, Complete, Refresh inbox, Close.
+        if (refresh) {
+            modal.items.push_back({"Refresh inbox"});
+            s_item_actions.push_back(ItemAction::kRefresh);
+        }
         modal.items.push_back({"Close"});
         s_item_actions.push_back(ItemAction::kClose);
         modal.selected_index = 0;
@@ -348,8 +426,17 @@ bool HandleItemActionSelection(int selected_index)
             (void)clip_playback_runtime::PlayFileAsync(entry.recording_path);
             break;
         case ItemAction::kViewDetails: {
-            std::lock_guard<std::mutex> lock(s_mutex);
-            s_pending_view_details_id = entry.recording_id;
+            if (entry.recording_id.empty() && !entry.todoist_id.empty()) {
+                {
+                    std::lock_guard<std::mutex> lock(s_mutex);
+                    s_task_detail = true;
+                    s_task_detail_focus = 0;
+                }
+                (void)UpdateDisplayStateAndRequestRefresh(display_service::RefreshMode::kFull);
+            } else {
+                std::lock_guard<std::mutex> lock(s_mutex);
+                s_pending_view_details_id = entry.recording_id;
+            }
             break;
         }
         case ItemAction::kFollowUp: {
@@ -362,7 +449,15 @@ bool HandleItemActionSelection(int selected_index)
             }
             break;
         }
+        case ItemAction::kRefresh:
+            todoist_service::RequestRefresh();
+            break;
         case ItemAction::kComplete: {
+            if (entry.recording_id.empty()) {
+                todoist_service::EnqueueClose(entry.todoist_id);
+                (void)SyncFromArchive(true);
+                break;
+            }
             const bool next_completed = !entry.completed;
             // Optimistic checkbox toggle, then persist; revert on failure. MarkRecordingCompleted
             // re-aggregates the archive counts so the dashboard reflects the change.
@@ -370,6 +465,8 @@ bool HandleItemActionSelection(int selected_index)
             if (!recording_archive_service::MarkRecordingCompleted(entry.recording_id,
                                                                    next_completed)) {
                 SetEntryChecked(entry.recording_id, entry.completed);
+            } else if (next_completed && !entry.todoist_id.empty()) {
+                todoist_service::EnqueueClose(entry.todoist_id);
             }
             break;
         }

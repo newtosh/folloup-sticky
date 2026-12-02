@@ -28,7 +28,7 @@ void ResetFocus();
 // Load the archive (SD read) and (re)build the timeline. Call on page entry / after mutations.
 esp_err_t SyncFromArchive(bool request_refresh_if_active);
 
-// Leave an entered item list (DOWN double-click). Returns true if a list was active.
+// Close an open task detail, or leave an entered item list. Returns true if either closed.
 bool ExitActiveControl();
 
 // Open the item-actions modal for the currently selected todo (View details / Follow up /

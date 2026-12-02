@@ -24,13 +24,18 @@ namespace {
 
 constexpr const char* kTag = "portal_net";
 
-// At most one MSS per send() call, so each call needs at most one new segment pbuf from lwIP and
-// progress is reported (and the deadline checked) segment by segment.
+// 1024 stays under the ~1.5 KB DMA hole that a full MSS pbuf (about 1630 B) would miss.
+// Backoff replaces the old 6 s spin: each EAGAIN waits longer, so alloc_fail does not climb
+// while the link catches up. The whole response still has to finish.
 constexpr ps_limits_t kLimits = {
-    .chunk = CONFIG_LWIP_TCP_MSS,
-    .deadline_us = 15 * 1000 * 1000,    // a whole buffer (e.g. the 27.6 KB page) must be out by 15 s
-    .stall_us = 6 * 1000 * 1000,        // ...and lwIP must accept at least one byte every 6 s
-    .report_stall_us = 1 * 1000 * 1000, // count as "slow" once a single wait passes 1 s
+    .chunk = 1024,
+    .deadline_us = 30 * 1000 * 1000,
+    .stall_us = 20 * 1000 * 1000,
+    .report_stall_us = 1 * 1000 * 1000,
+};
+
+struct SendPace {
+    int streak = 0;
 };
 
 std::atomic<uint32_t> s_alloc_fail_count{0};
@@ -73,16 +78,29 @@ void OnAllocFailed(size_t size, uint32_t caps, const char*)
     s_alloc_fail_last_task[i] = '\0';
 }
 
-int SendNonBlocking(void*, int fd, const char* buf, size_t len)
+int SendNonBlocking(void* ctx, int fd, const char* buf, size_t len)
 {
     // MSG_DONTWAIT: lwIP copies what fits in the send buffer and returns at once (EAGAIN when
     // full, ENOMEM when it could not get a pbuf), so SO_SNDTIMEO never blocks the httpd task.
-    return lwip_send(fd, buf, len, MSG_DONTWAIT);
+    const int sent = lwip_send(fd, buf, len, MSG_DONTWAIT);
+    if (sent > 0 && ctx != nullptr) {
+        static_cast<SendPace*>(ctx)->streak = 0;
+    }
+    return sent;
 }
 
-void YieldTick(void*)
+void YieldTick(void* ctx)
 {
-    vTaskDelay(1);  // one tick (10 ms at CONFIG_FREERTOS_HZ=100): ACKs arrive, TX frees buffers
+    int streak = 0;
+    if (ctx != nullptr) {
+        streak = static_cast<SendPace*>(ctx)->streak++;
+    }
+    // 20, 40, 80, 160, 320 ms. ACKs free the DMA pbuf before the next attempt.
+    unsigned ms = 20u << (streak > 4 ? 4 : streak);
+    if (ms > 320) {
+        ms = 320;
+    }
+    vTaskDelay(pdMS_TO_TICKS(ms));
 }
 
 int64_t NowUs(void*)
@@ -111,7 +129,8 @@ int RobustSend(httpd_handle_t, int fd, const char* buf, size_t len, int)
     if (len == 0) {
         return 0;
     }
-    const ps_ops_t ops = {SendNonBlocking, YieldTick, NowUs, nullptr};
+    SendPace pace = {};
+    const ps_ops_t ops = {SendNonBlocking, YieldTick, NowUs, &pace};
     ps_stats_t stats = {};
     const ps_result_t result = ps_send_all(&ops, &kLimits, fd, buf, len, &stats);
     if (result == PS_OK) {
@@ -156,7 +175,10 @@ esp_err_t AttachRobustSend(httpd_handle_t server, int sockfd)
 {
     // Nagle stays on: httpd_resp_send writes each header as four tiny send() calls, and Nagle is
     // what coalesces them into one segment instead of a burst of tiny frames, each needing its own
-    // Wi-Fi TX buffer.
+    // Wi-Fi TX buffer. A small send buffer keeps lwIP from queueing more than about two 1 KB
+    // pbufs, which is what ran the DMA pool out on AP+STA.
+    const int sndbuf = 2048;
+    (void)lwip_setsockopt(sockfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
     return httpd_sess_set_send_override(server, sockfd, RobustSend);
 }
 

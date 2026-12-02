@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "epaper_ui/ascii_text.h"
 #include "epaper_ui/bitmap_font.h"
 #include "epaper_ui/generated_epaper_fonts.h"
 
@@ -94,8 +95,26 @@ FontSelection FontForRole(design::TypographyRole role)
 int MeasureText(design::TypographyRole role, std::string_view text)
 {
     const FontSelection selection = FontForRole(role);
-    return ScaleMetric(epaper_font::MeasureText(*selection.font, text, selection.tracking),
-                       selection);
+    AsciiCursor cursor;
+    AsciiCursorInit(&cursor, text);
+    int width = 0;
+    bool first = true;
+    char ch = 0;
+    while (AsciiCursorNext(&cursor, &ch)) {
+        if (ch == '\r' || ch == '\n') {
+            break;
+        }
+        const epaper_font::GlyphBitmap* glyph = epaper_font::FindGlyph(*selection.font, ch);
+        if (glyph == nullptr) {
+            continue;
+        }
+        if (!first) {
+            width += std::max(selection.tracking, 0);
+        }
+        width += glyph->advance;
+        first = false;
+    }
+    return ScaleMetric(width, selection);
 }
 
 int LineHeight(design::TypographyRole role)
@@ -115,11 +134,17 @@ void DrawText(const DrawPixelFn& draw_pixel,
               design::TypographyRole role)
 {
     const FontSelection selection = FontForRole(role);
+    AsciiCursor cursor;
+    AsciiCursorInit(&cursor, text);
     int cursor_x = x;
-    for (size_t index = 0; index < text.size(); ++index) {
-        const epaper_font::GlyphBitmap* glyph =
-            epaper_font::FindGlyph(*selection.font, text[index]);
+    bool have_next = false;
+    char ch = 0;
+    have_next = AsciiCursorNext(&cursor, &ch);
+    while (have_next) {
+        const epaper_font::GlyphBitmap* glyph = epaper_font::FindGlyph(*selection.font, ch);
+        const bool more = AsciiCursorNext(&cursor, &ch);
         if (glyph == nullptr) {
+            have_next = more;
             continue;
         }
 
@@ -161,9 +186,10 @@ void DrawText(const DrawPixelFn& draw_pixel,
         }
 
         cursor_x += ScaleMetric(glyph->advance, selection);
-        if (index + 1 < text.size()) {
+        if (more) {
             cursor_x += ScaleMetric(selection.tracking, selection);
         }
+        have_next = more;
     }
 }
 

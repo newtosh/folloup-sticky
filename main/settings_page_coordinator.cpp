@@ -27,6 +27,9 @@ enum class Value : uint8_t {
     kGeminiSummary,
     kGeminiDetail,
     kGeminiModel,
+    kTodoistSummary,
+    kTodoistUrl,
+    kTodoistKey,
     kClock,
     kTimezoneCity,
     kTimeSource,
@@ -66,8 +69,9 @@ constexpr SettingsEntryKind kSdStatus = SettingsEntryKind::kSdStatus;
 // Row tables: const, in flash. Layout follows settings-ia/DESIGN.md section 2 (final per section 5).
 constexpr EntryDef kRootEntries[] = {
     {kHeader, "Connect"},
-    {kRow, "Wi-Fi & AP", SettingsAction::kOpenConnect, Value::kWifiSummary},
+    {kRow, "Wi-Fi", SettingsAction::kOpenConnect, Value::kWifiSummary},
     {kRow, "Gemini key", SettingsAction::kOpenGemini, Value::kGeminiSummary},
+    {kRow, "Todoist", SettingsAction::kOpenTodoist, Value::kTodoistSummary},
     {kHeader, "Device"},
     {kRow, "Time & sleep", SettingsAction::kOpenTimeSleep, Value::kClock},
     {kRow, "Power & battery", SettingsAction::kOpenPower, Value::kBatterySummary},
@@ -81,9 +85,9 @@ constexpr EntryDef kConnectEntries[] = {
     {kHeader, "Wi-Fi"},
     {kToggle, "Wi-Fi", SettingsAction::kToggleWifi},
     {kRow, "Network", SettingsAction::kOpenWifiNetwork, Value::kWifiNetwork},
-    {kHeader, "Setup access point"},
+    {kHeader, "Portal"},
     {kToggle, "Access point", SettingsAction::kToggleAccessPoint},
-    {kNote, "192.168.71.1 - turns off after 10 min idle"},
+    {kNote, "On Wi-Fi, open the device IP"},
     {kHeader, "Status"},
     {kRow, "IP address", SettingsAction::kNone, Value::kIpAddress},
 };
@@ -92,11 +96,22 @@ constexpr EntryDef kGeminiEntries[] = {
     {kHeader, "API key"},
     {kRow, "Status", SettingsAction::kNone, Value::kGeminiDetail},
     {kRow, "Model", SettingsAction::kCycleGeminiModel, Value::kGeminiModel},
-    {kNote, "Change it from the setup portal:"},
-    {kNote, "turn on the access point, join it with"},
-    {kNote, "your phone, open 192.168.71.1."},
+    {kNote, "Open the portal on Wi-Fi."},
+    {kNote, "The address is on the Wi-Fi page."},
+    {kNote, "Setup network only if Wi-Fi is down."},
     {kButton, "Turn on access point", SettingsAction::kTurnOnAccessPoint},
     {kButton, "Clear key", SettingsAction::kClearGeminiKey},
+};
+
+constexpr EntryDef kTodoistEntries[] = {
+    {kHeader, "Relay"},
+    {kToggle, "Enabled", SettingsAction::kToggleTodoist},
+    {kRow, "URL", SettingsAction::kNone, Value::kTodoistUrl},
+    {kRow, "Key", SettingsAction::kNone, Value::kTodoistKey},
+    {kButton, "Test connection", SettingsAction::kTestTodoist},
+    {kNote, "Set the URL and key in the"},
+    {kNote, "portal on this Wi-Fi network."},
+    {kButton, "Turn on access point", SettingsAction::kTurnOnAccessPoint},
 };
 
 constexpr EntryDef kTimeSleepEntries[] = {
@@ -116,7 +131,7 @@ constexpr EntryDef kPowerEntries[] = {
     {kRow, "Level", SettingsAction::kNone, Value::kBatteryLevel},
     {kRow, "Last power-off", SettingsAction::kNone, Value::kLastPowerOff},
     {kHeader, "Power"},
-    {kRow, "AP auto-off", SettingsAction::kNone, Value::kFixed, "10 min"},
+    {kRow, "Setup AP idle", SettingsAction::kNone, Value::kFixed, "10 min"},
     {kRow, "Dialogs close after", SettingsAction::kNone, Value::kFixed, "30 s"},
     {kNote, "Power key: tap lock, 1 s menu, 6 s off"},
     {kButton, "Shut down", SettingsAction::kShutDown},
@@ -144,15 +159,17 @@ constexpr EntryDef kAboutEntries[] = {
     {kRow, "Board", SettingsAction::kNone, Value::kFixed, "ESP32-S3 3.97\""},
     {kHeader, "Help"},
     {kRow, "Show tutorial", SettingsAction::kShowTutorial},
-    {kRow, "Logs", SettingsAction::kNone, Value::kFixed, "/api/logs (AP on)"},
+    {kRow, "Logs", SettingsAction::kNone, Value::kFixed, "On the portal"},
 };
 
 constexpr SectionDef kSections[] = {
     {SettingsSection::kRoot, "Settings", kRootEntries, static_cast<int>(std::size(kRootEntries))},
-    {SettingsSection::kConnect, "Wi-Fi & AP", kConnectEntries,
+    {SettingsSection::kConnect, "Wi-Fi", kConnectEntries,
      static_cast<int>(std::size(kConnectEntries))},
     {SettingsSection::kGemini, "Gemini key", kGeminiEntries,
      static_cast<int>(std::size(kGeminiEntries))},
+    {SettingsSection::kTodoist, "Todoist", kTodoistEntries,
+     static_cast<int>(std::size(kTodoistEntries))},
     {SettingsSection::kTimeSleep, "Time & sleep", kTimeSleepEntries,
      static_cast<int>(std::size(kTimeSleepEntries))},
     {SettingsSection::kPower, "Power & battery", kPowerEntries,
@@ -167,6 +184,7 @@ constexpr SectionDef kSections[] = {
 static_assert(std::size(kRootEntries) <= epaper_ui::kSettingsMaxEntries);
 static_assert(std::size(kConnectEntries) <= epaper_ui::kSettingsMaxEntries);
 static_assert(std::size(kGeminiEntries) <= epaper_ui::kSettingsMaxEntries);
+static_assert(std::size(kTodoistEntries) <= epaper_ui::kSettingsMaxEntries);
 static_assert(std::size(kTimeSleepEntries) <= epaper_ui::kSettingsMaxEntries);
 static_assert(std::size(kPowerEntries) <= epaper_ui::kSettingsMaxEntries);
 static_assert(std::size(kSoundEntries) <= epaper_ui::kSettingsMaxEntries);
@@ -313,7 +331,7 @@ void FormatValue(const EntryDef& entry, const SettingsInputs& in, char* out)
             } else if (in.wifi.connected && !in.wifi.ssid.empty()) {
                 Copy(out, in.wifi.ssid);
             } else if (in.wifi.access_point_mode) {
-                Copy(out, "AP on");
+                Copy(out, "Setup AP");
             } else {
                 Copy(out, "Not connected");
             }
@@ -326,8 +344,17 @@ void FormatValue(const EntryDef& entry, const SettingsInputs& in, char* out)
             }
             return;
         case Value::kIpAddress:
-            Copy(out, in.wifi.connected && !in.wifi.ip_address.empty() ? std::string_view(in.wifi.ip_address)
-                                                                        : std::string_view("-"));
+            if (in.wifi.connected && !in.wifi.ip_address.empty()) {
+                Copy(out, in.wifi.ip_address);
+            } else if (in.wifi.access_point_mode && !in.wifi.ap_url.empty()) {
+                const char* host = in.wifi.ap_url.c_str();
+                if (std::strncmp(host, "http://", 7) == 0) {
+                    host += 7;
+                }
+                Copy(out, host);
+            } else {
+                Copy(out, "-");
+            }
             return;
         case Value::kGeminiSummary:
             Copy(out, in.gemini.configured ? "Set" : "Not set");
@@ -351,6 +378,25 @@ void FormatValue(const EntryDef& entry, const SettingsInputs& in, char* out)
             Copy(out, name.empty() ? std::string_view("gemini-3.5-flash-lite") : name);
             return;
         }
+        case Value::kTodoistSummary:
+            Copy(out, in.todoist.enabled ? "On" : "Off");
+            return;
+        case Value::kTodoistUrl: {
+            std::string_view url = in.todoist.url;
+            if (url.compare(0, 8, "https://") == 0) {
+                url.remove_prefix(8);
+            }
+            Copy(out, url.empty() ? std::string_view("Not set") : url);
+            return;
+        }
+        case Value::kTodoistKey:
+            if (in.todoist.has_key) {
+                std::snprintf(out, epaper_ui::kSettingsValueMaxLength, "Set (...%.4s)",
+                              in.todoist.key_last4.c_str());
+            } else {
+                Copy(out, "Not set");
+            }
+            return;
         case Value::kClock:
             Copy(out, in.clock_text.empty() ? std::string_view("--:--") : std::string_view(in.clock_text));
             return;
@@ -513,6 +559,53 @@ void SettingsPageCoordinator::BuildState(const SettingsInputs& inputs,
         state.disabled = entry.disabled;
         state.chevron = entry.kind == kRow && OpensPage(entry.action);
         FormatValue(entry, inputs, state.value);
+        if (entry.kind == kNote) {
+            const wifi_service::UiState& wifi = inputs.wifi;
+            const bool on_lan = wifi.connected && !wifi.ip_address.empty();
+            const bool on_ap = wifi.access_point_mode && !on_lan;
+            const char* ap_host = wifi.ap_url.c_str();
+            if (std::strncmp(ap_host, "http://", 7) == 0) {
+                ap_host += 7;
+            }
+            auto put = [&](int slot, const char* text) {
+                std::snprintf(portal_hint_[slot], sizeof(portal_hint_[slot]), "%s",
+                              text != nullptr ? text : "");
+                state.label = portal_hint_[slot];
+            };
+            if (std::strcmp(entry.label, "On Wi-Fi, open the device IP") == 0) {
+                if (on_lan) {
+                    put(0, wifi.mdns_host.empty() ? wifi.ip_address.c_str() : wifi.mdns_host.c_str());
+                } else if (on_ap) {
+                    put(0, wifi.ap_ssid.c_str());
+                }
+            } else if (std::strcmp(entry.label, "Open the portal on Wi-Fi.") == 0) {
+                if (on_ap) {
+                    put(1, "Join the setup network");
+                }
+            } else if (std::strcmp(entry.label, "The address is on the Wi-Fi page.") == 0) {
+                if (on_lan) {
+                    std::snprintf(portal_hint_[2], sizeof(portal_hint_[2]), "http://%s",
+                                  wifi.ip_address.c_str());
+                    state.label = portal_hint_[2];
+                } else if (on_ap) {
+                    put(2, wifi.ap_ssid.c_str());
+                }
+            } else if (std::strcmp(entry.label, "Setup network only if Wi-Fi is down.") == 0) {
+                if (on_lan && !wifi.mdns_host.empty()) {
+                    put(3, wifi.mdns_host.c_str());
+                } else if (on_ap) {
+                    put(3, ap_host);
+                }
+            } else if (std::strcmp(entry.label, "portal on this Wi-Fi network.") == 0) {
+                if (on_lan) {
+                    std::snprintf(portal_hint_[5], sizeof(portal_hint_[5]), "http://%s",
+                                  wifi.ip_address.c_str());
+                    state.label = portal_hint_[5];
+                } else if (on_ap) {
+                    put(5, ap_host);
+                }
+            }
+        }
         switch (entry.action) {
             case SettingsAction::kToggleWifi:
                 state.toggle_on = inputs.wifi.wifi_enabled;
@@ -523,12 +616,19 @@ void SettingsPageCoordinator::BuildState(const SettingsInputs& inputs,
             case SettingsAction::kToggleSounds:
                 state.toggle_on = !inputs.sounds_muted;
                 break;
+            case SettingsAction::kToggleTodoist:
+                state.toggle_on = inputs.todoist.enabled;
+                break;
             case SettingsAction::kEnableOtg:
                 state.label = OtgLabel(inputs.storage.mode);
                 break;
             case SettingsAction::kTurnOnAccessPoint:
-                state.label = inputs.wifi.access_point_mode ? "Turn off access point"
-                                                            : "Turn on access point";
+                if (inputs.wifi.connected && !inputs.wifi.access_point_mode) {
+                    state.label = "Portal is on Wi-Fi";
+                } else {
+                    state.label = inputs.wifi.access_point_mode ? "Turn off access point"
+                                                                : "Turn on access point";
+                }
                 break;
             case SettingsAction::kClearGeminiKey:
                 if (clear_key_armed_) {
@@ -565,6 +665,8 @@ SettingsSection SettingsPageCoordinator::SectionOpenedBy(SettingsAction action)
             return SettingsSection::kConnect;
         case SettingsAction::kOpenGemini:
             return SettingsSection::kGemini;
+        case SettingsAction::kOpenTodoist:
+            return SettingsSection::kTodoist;
         case SettingsAction::kOpenTimeSleep:
             return SettingsSection::kTimeSleep;
         case SettingsAction::kOpenPower:
@@ -587,6 +689,8 @@ SettingsAction SettingsPageCoordinator::ActionOpening(SettingsSection section)
             return SettingsAction::kOpenConnect;
         case SettingsSection::kGemini:
             return SettingsAction::kOpenGemini;
+        case SettingsSection::kTodoist:
+            return SettingsAction::kOpenTodoist;
         case SettingsSection::kTimeSleep:
             return SettingsAction::kOpenTimeSleep;
         case SettingsSection::kPower:

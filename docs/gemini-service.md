@@ -117,7 +117,7 @@ Authentication is skipped when:
 - no API key is configured
 - a request is already in flight
 - Wi-Fi is not connected
-- Wi-Fi is in access-point mode
+- the setup access point is up (the fallback used when the device has not joined Wi-Fi)
 
 Followup currently treats `ready` as:
 

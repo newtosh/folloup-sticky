@@ -82,7 +82,7 @@ NavigationModel BuildWifiPageNavigationModel()
     NavigationModel model = {};
     model.scope = NavigationScope::kWifi;
 
-    // Back chevron (child of Settings > Wi-Fi & AP): first focus stop, one UP above the list.
+    // Back chevron (child of Settings > Wi-Fi): first focus stop, one UP above the list.
     AddItem(model,
             NavigationItemSection::kWifiPageControls,
             NavigationItemRole::kWifiPageBack,

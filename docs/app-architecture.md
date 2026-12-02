@@ -815,13 +815,14 @@ The build-time Wi-Fi/time defaults live under `Folloup Settings`:
 - `CONFIG_FOLLOWUP_DEFAULT_TIMEZONE_NAME`
 
 Saved NVS Wi-Fi credentials take precedence over built-in sdkconfig
-credentials. If neither exists, or if `CONFIG_FOLLOWUP_WIFI_START_IN_AP_MODE`
-is enabled, `wifi_service` enters open AP setup mode and serves backend routes
-at the SoftAP URL, normally `http://192.168.71.1` (the AP uses 192.168.71.1/24, or
-10.71.71.1/24 if the station's network overlaps it; ESP-IDF's default 192.168.4.1 clashes with
-some home LANs). The current backend
-intentionally exposes JSON/form endpoints only; it does not embed the old
-portal UI and does not add DNS captive-portal redirection.
+credentials. When the station has joined, the portal is the DHCP address
+(`http://10.x.x.x`) and `http://followup-xxxxxx.local`. The setup access point
+stays off. It comes up only when Wi-Fi is on and no known network is joined,
+after the connect timeout: SSID `Followup-XXXX`, normally `http://192.168.71.1`
+(192.168.71.1/24, or 10.71.71.1/24 if the station's network overlaps it).
+Once the station connects and nobody is in the middle of a setup session, the
+access point goes away again and the portal stays on the LAN address. httpd
+listens on 0.0.0.0:80, so either interface can reach it.
 
 Current Wi-Fi backend routes:
 
