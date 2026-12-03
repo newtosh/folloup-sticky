@@ -54,7 +54,6 @@ bool s_ready = false;
 bool s_open = false;
 bool s_editor = false;
 bool s_fn_down = false;
-bool s_fn_long = false;
 int s_highlight = 0;
 int s_focus = 0;
 int s_menu = 0;
@@ -703,21 +702,16 @@ ButtonEffect HandleButton(const button_service::ButtonEventInfo& event)
 
     if (fn && event.event == button_service::ButtonEvent::kPressDown) {
         s_fn_down = true;
-        s_fn_long = false;
         effect.kind = ButtonKind::kEat;
         return effect;
     }
+    // LONG_PRESS_START fires at 400 ms while FN is still down. Open then.
+    // iot_button emits no SINGLE_CLICK after a long press, so the release
+    // (LONG_PRESS_UP, then PRESS_UP) is eaten and the wheel stays open.
+    // A later short press still closes, on SINGLE_CLICK. The button callback
+    // only queues this onto input_callbacks; the draw is posted to ui_refresh.
     if (fn && event.event == button_service::ButtonEvent::kLongPressStart) {
-        s_fn_long = true;
-        effect.kind = ButtonKind::kEat;
-        return effect;
-    }
-    if (fn && (event.event == button_service::ButtonEvent::kPressUp ||
-               event.event == button_service::ButtonEvent::kLongPressUp)) {
-        const bool open_now = s_fn_long && event.event == button_service::ButtonEvent::kLongPressUp;
-        s_fn_down = false;
-        s_fn_long = false;
-        if (open_now && !s_open && !s_editor && !OpenBlocked()) {
+        if (!s_open && !s_editor && !OpenBlocked()) {
             OpenWheelLocked();
             if (s_open) {
                 effect.kind = ButtonKind::kOpen;
@@ -725,6 +719,12 @@ ButtonEffect HandleButton(const button_service::ButtonEventInfo& event)
                 return effect;
             }
         }
+        effect.kind = ButtonKind::kEat;
+        return effect;
+    }
+    if (fn && (event.event == button_service::ButtonEvent::kPressUp ||
+               event.event == button_service::ButtonEvent::kLongPressUp)) {
+        s_fn_down = false;
         effect.kind = ButtonKind::kEat;
         return effect;
     }

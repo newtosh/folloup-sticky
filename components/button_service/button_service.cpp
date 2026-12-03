@@ -27,8 +27,9 @@ constexpr uint16_t kActionShortPressMs = 300;
 //     and below BOOT's record hold.
 constexpr uint16_t kActionLongPressMs = 500;
 constexpr uint16_t kNavigationLongPressMs = 350;
-// 400 ms: above the 180 ms click, below BOOT's 500 ms record hold. Releasing
-// after this opens the action wheel. A shorter press stays a click and does nothing.
+// 400 ms: above the 180 ms click, below BOOT's 500 ms record hold. The action
+// wheel appears when this hold is reached, while FN is still down. A shorter
+// press stays a click and does nothing while the wheel is closed.
 constexpr uint16_t kFunctionLongPressMs = 400;
 
 struct ButtonContext {
