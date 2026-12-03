@@ -135,7 +135,7 @@ footer_runtime::ProjectionState BuildFooterProjectionStateLocked()
 
 bool SectionShowsStorage(SettingsSection section)
 {
-    return section == SettingsSection::kRoot || section == SettingsSection::kStorage;
+    return section == SettingsSection::kSystemGroup || section == SettingsSection::kStorage;
 }
 
 // Live values for the rows, gathered into the PSRAM scratch (no large stack temporaries).
@@ -349,11 +349,12 @@ bool RequestParentSection()
         return false;
     }
     const SettingsSection section = s_coordinator->section();
-    if (section == SettingsSection::kRoot) {
+    const SettingsSection parent = SettingsPageCoordinator::ParentOf(section);
+    if (parent == section) {
         return false;
     }
     s_has_pending_section = true;
-    s_pending_section = SettingsSection::kRoot;
+    s_pending_section = parent;
     s_pending_focus_action = SettingsPageCoordinator::ActionOpening(section);
     return true;
 }

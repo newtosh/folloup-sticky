@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <string_view>
 
+#include "design_tokens.h"
 #include "epaper_ui/button.h"
 #include "epaper_ui/menu_toggle.h"
 #include "epaper_ui/page_title.h"
@@ -179,6 +180,19 @@ void DrawSettingsPage(uint8_t* framebuffer,
     DrawStatusBar(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
                   status_bar_state);
 
+    const int footer_top = design::FooterTop(portrait_height);
+    // Hint, then the version line above it. Both sit above the footer and are not rows.
+    int content_bottom = footer_top - design::spacing::k8;
+    if (!state.footer_hint.empty()) {
+        canvas.Text(kSideInset, footer_top - 28, state.footer_hint, kNoteRole, design::color::kBlack);
+        content_bottom = footer_top - 36;
+    }
+    if (!state.version_text.empty()) {
+        canvas.Text(kSideInset, footer_top - 52, state.version_text,
+                    design::TypographyRole::kLabelSmall, design::color::kBlack);
+        content_bottom = footer_top - 60;
+    }
+
     int y = DrawPageTitle(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
                           kSideInset, StatusBarHeight() + kTopGap, state.title_text,
                           state.show_back, state.back_selected) +
@@ -187,6 +201,13 @@ void DrawSettingsPage(uint8_t* framebuffer,
     const int count = std::clamp(state.entry_count, 0, kSettingsMaxEntries);
     for (int index = 0; index < count; ++index) {
         const SettingsEntryState& entry = state.entries[static_cast<size_t>(index)];
+        const int block = entry.kind == SettingsEntryKind::kHeader ||
+                                  entry.kind == SettingsEntryKind::kNote
+                              ? LineHeight(kNoteRole) + design::spacing::k8
+                              : kRowHeight;
+        if (y + block > content_bottom) {
+            break;
+        }
         switch (entry.kind) {
             case SettingsEntryKind::kHeader:
                 y = DrawHeader(canvas, y, entry);

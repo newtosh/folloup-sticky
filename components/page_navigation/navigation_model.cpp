@@ -59,11 +59,13 @@ bool NavigationModel::IsRoleSelected(int selected_index, NavigationItemRole role
 
 NavigationModel BuildSettingsPageNavigationModel(bool with_back,
                                                  const int* entry_indexes,
-                                                 int entry_count)
+                                                 int entry_count,
+                                                 bool include_footer)
 {
     NavigationModel model = {};
     model.scope = NavigationScope::kSettings;
-    model.items.reserve(static_cast<size_t>((with_back ? 1 : 0) + entry_count + 4));
+    model.items.reserve(static_cast<size_t>((with_back ? 1 : 0) + entry_count +
+                                            (include_footer ? 4 : 0)));
 
     if (with_back) {
         AddItem(model, NavigationItemSection::kSettingsPageMenu,
@@ -73,7 +75,9 @@ NavigationModel BuildSettingsPageNavigationModel(bool with_back,
         AddItem(model, NavigationItemSection::kSettingsPageMenu,
                 NavigationItemRole::kSettingsListItem, entry_indexes[index]);
     }
-    AddFooterItems(model);
+    if (include_footer) {
+        AddFooterItems(model);
+    }
     return model;
 }
 

@@ -102,9 +102,7 @@ std::array<VisibleFooterButton, kMaxFooterButtons> VisibleFooterButtons(const Gl
 
 LayoutGrid BuildGrid(int portrait_width, int portrait_height)
 {
-    const int y = std::max(0,
-                           portrait_height - design::global_footer::kBottomPadding -
-                               design::global_footer::kButtonSize);
+    const int y = std::max(0, design::FooterTop(portrait_height));
 
     LayoutGrid grid = {};
     grid.origin_x = design::spacing::k16;

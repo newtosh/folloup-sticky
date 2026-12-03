@@ -39,8 +39,7 @@ Layout BuildLayout(int portrait_width, int portrait_height, const WifiPageState&
     const int page_width = std::max(0, portrait_width - (2 * kSideInset));
     const int title_y = StatusBarHeight() + kTopGap;
     const int title_bottom = title_y + LineHeight(kTitleRole);
-    const int footer_top = portrait_height - design::global_footer::kBottomPadding -
-                           design::global_footer::kButtonSize;
+    const int footer_top = design::FooterTop(portrait_height);
     const int bottom_limit = std::max(title_bottom, footer_top - kFooterButtonGap);
 
     PasswordInputStyle password_style = {};

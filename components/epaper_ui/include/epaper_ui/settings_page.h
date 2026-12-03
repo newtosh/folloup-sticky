@@ -44,6 +44,9 @@ struct SettingsPageState {
     int entry_count = 0;
     std::array<SettingsEntryState, kSettingsMaxEntries> entries = {};
     SdStatusState storage_status = {};
+    // Drawn above the footer. Empty on a leaf. Not a focus stop.
+    std::string_view footer_hint = {};
+    std::string_view version_text = {};
 };
 
 void DrawSettingsPage(uint8_t* framebuffer,

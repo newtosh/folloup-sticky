@@ -19,6 +19,9 @@
 // current section's table plus live values into a generic list state.
 enum class SettingsSection : uint8_t {
     kRoot = 0,
+    kConnectGroup,
+    kDeviceGroup,
+    kSystemGroup,
     kConnect,
     kGemini,
     kTodoist,
@@ -31,6 +34,9 @@ enum class SettingsSection : uint8_t {
 
 enum class SettingsAction : uint8_t {
     kNone = 0,
+    kOpenConnectGroup,
+    kOpenDeviceGroup,
+    kOpenSystemGroup,
     kOpenConnect,
     kOpenGemini,
     kOpenTodoist,
@@ -99,15 +105,18 @@ public:
     // The sub-page a row opens (kRoot when it opens none), and the root row that opens a section.
     static SettingsSection SectionOpenedBy(SettingsAction action);
     static SettingsAction ActionOpening(SettingsSection section);
+    // kRoot for the landing, which has no parent inside Settings.
+    static SettingsSection ParentOf(SettingsSection section);
     static const char* SectionName(SettingsSection section);
 
 private:
     // Live portal lines. Notes are string_views, so the text has to outlive BuildState.
     mutable char portal_hint_[6][48] = {};
+    mutable char version_[32] = {};
     SettingsSection section_ = SettingsSection::kRoot;
     bool clear_key_armed_ = false;
     page_navigation::NavigationModel navigation_model_ =
-        page_navigation::BuildSettingsPageNavigationModel();
+        page_navigation::BuildSettingsPageNavigationModel(false, nullptr, 0, false);
     page_navigation::RovingFocus focus_{navigation_model_.item_count, 0};
 };
 
