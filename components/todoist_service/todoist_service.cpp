@@ -44,6 +44,7 @@ constexpr int64_t kRefreshIntervalUs = 60LL * 1000 * 1000;
 constexpr uint8_t kJobDrain = 1;
 constexpr uint8_t kJobRefresh = 2;
 constexpr uint8_t kJobTest = 4;
+constexpr uint8_t kJobPromote = 8;
 
 // Retained copies live in PSRAM. malloc() of 2048 bytes or less stays in
 // internal RAM, and that region is also what lwIP's tcpip task needs for DMA.
@@ -81,6 +82,13 @@ PodPending* s_pending = nullptr;
 size_t s_pending_count = 0;
 std::atomic<uint8_t> s_jobs{0};
 std::atomic<bool> s_worker{false};
+
+struct PromoteSlot {
+    char recording_id[64] = {};
+    char request_id[40] = {};
+    char text[kMaxText + 1] = {};
+};
+PromoteSlot* s_promote = nullptr;
 std::atomic<bool> s_disk_loaded{false};
 std::atomic<bool> s_load_started{false};
 std::atomic<bool> s_portal{false};
@@ -673,6 +681,45 @@ bool SaveNamed(const char* name, const char* payload, size_t payload_len)
     return io.ok;
 }
 
+struct NamedSave {
+    char name[16];
+    char* payload;
+    size_t len;
+};
+
+void NamedSaveOnStorage(void* arg)
+{
+    auto* save = static_cast<NamedSave*>(arg);
+    if (save == nullptr) {
+        return;
+    }
+    (void)SaveNamed(save->name, save->payload, save->len);
+    heap_caps_free(save->payload);
+    heap_caps_free(save);
+}
+
+// File bytes stay in PSRAM. The storage worker (internal stack) does the flash write.
+void QueueNamedSave(const char* name, char* payload, size_t len)
+{
+    if (payload == nullptr) {
+        return;
+    }
+    auto* save = static_cast<NamedSave*>(heap_caps_calloc(1, sizeof(NamedSave), kPsramCaps));
+    if (save == nullptr) {
+        heap_caps_free(payload);
+        ESP_LOGW(kTag, "Todoist save alloc failed");
+        return;
+    }
+    std::snprintf(save->name, sizeof(save->name), "%s", name != nullptr ? name : "");
+    save->payload = payload;
+    save->len = len;
+    if (storage_service::Defer(NamedSaveOnStorage, save) != ESP_OK) {
+        ESP_LOGW(kTag, "Todoist save deferred failed name=%s", save->name);
+        heap_caps_free(save->payload);
+        heap_caps_free(save);
+    }
+}
+
 char* LoadNamed(const char* name, size_t* out_len)
 {
     if (out_len != nullptr) {
@@ -763,8 +810,7 @@ void PersistPending()
         json = SerializePending(&len);
     }
     if (json != nullptr) {
-        (void)SaveNamed("pending.json", json, len);
-        heap_caps_free(json);
+        QueueNamedSave("pending.json", json, len);
     }
 }
 
@@ -811,6 +857,16 @@ void DrainQueue(const char* base, const char* key)
             std::memcpy(items, s_pending, count * sizeof(PodPending));
         }
     }
+    struct LinkItem {
+        char recording_id[48];
+        char request_id[40];
+        char todoist_id[48];
+    };
+    struct LinkBatch {
+        size_t count;
+        LinkItem item[kMaxPending];
+    };
+    auto* links = static_cast<LinkBatch*>(heap_caps_calloc(1, sizeof(LinkBatch), kPsramCaps));
     size_t keep_count = 0;
     bool stop = false;
     for (size_t i = 0; i < count; ++i) {
@@ -857,8 +913,12 @@ void DrainQueue(const char* base, const char* key)
         char preview[40] = {};
         TruncateText(item.text, preview, sizeof(preview));
         if (http.status >= 200 && http.status < 300 && created[0] != '\0') {
-            (void)recording_archive_service::SetRecordingTodoistLink(item.recording_id,
-                                                                     item.request_id, created);
+            if (links != nullptr && links->count < kMaxPending) {
+                LinkItem& link = links->item[links->count++];
+                std::snprintf(link.recording_id, sizeof(link.recording_id), "%s", item.recording_id);
+                std::snprintf(link.request_id, sizeof(link.request_id), "%s", item.request_id);
+                std::snprintf(link.todoist_id, sizeof(link.todoist_id), "%s", created);
+            }
             ESP_LOGI(kTag, "Todoist send ok http=%d bytes=%u id=%.8s text=\"%s\"", http.status,
                      static_cast<unsigned>(http.bytes), created, preview);
         } else {
@@ -885,6 +945,26 @@ void DrainQueue(const char* base, const char* key)
     }
     heap_caps_free(items);
     heap_caps_free(keep);
+    if (links != nullptr && links->count > 0) {
+        if (storage_service::Defer(
+                [](void* arg) {
+                    auto* batch = static_cast<LinkBatch*>(arg);
+                    if (batch == nullptr) {
+                        return;
+                    }
+                    for (size_t i = 0; i < batch->count; ++i) {
+                        (void)recording_archive_service::SetRecordingTodoistLink(
+                            batch->item[i].recording_id, batch->item[i].request_id,
+                            batch->item[i].todoist_id);
+                    }
+                    heap_caps_free(batch);
+                },
+                links) != ESP_OK) {
+            heap_caps_free(links);
+        }
+    } else {
+        heap_caps_free(links);
+    }
     PersistPending();
 }
 
@@ -922,8 +1002,7 @@ void RefreshInbox(const char* base, const char* key, bool from_test, Event* even
     size_t json_len = 0;
     char* json = SerializeInbox(now, tasks, task_count, &json_len);
     if (json != nullptr) {
-        (void)SaveNamed("inbox.json", json, json_len);
-        heap_caps_free(json);
+        QueueNamedSave("inbox.json", json, json_len);
     }
     {
         std::lock_guard<std::mutex> lock(s_mutex);
@@ -944,6 +1023,80 @@ void RefreshInbox(const char* base, const char* key, bool from_test, Event* even
             event->message = "Todoist ok: " + std::to_string(task_count);
         }
     }
+}
+
+void RunPromote(const char* base, const char* key, Event* event)
+{
+    PromoteSlot job = {};
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (s_promote == nullptr || s_promote->recording_id[0] == '\0') {
+            return;
+        }
+        job = *s_promote;
+        s_promote->recording_id[0] = '\0';
+        s_promote->text[0] = '\0';
+    }
+    if (event == nullptr) {
+        return;
+    }
+    if (!wifi_service::IsConnected()) {
+        event->promote = PromoteOutcome::kOffline;
+        return;
+    }
+    char* payload = QuickPayload(job.text);
+    char url[320] = {};
+    std::snprintf(url, sizeof(url), "%s/v1/tasks/quick", base != nullptr ? base : "");
+    const HttpResult http = HttpRequest(url, key, true, payload, job.request_id);
+    heap_caps_free(payload);
+    char created[48] = {};
+    CopyJsonStringCap(FindKey(http.body, "id"), created, sizeof(created), sizeof(created) - 1);
+    char preview[40] = {};
+    TruncateText(job.text, preview, sizeof(preview));
+    if (http.status == 0) {
+        ESP_LOGW(kTag, "Todoist promote offline text=\"%s\"", preview);
+        event->promote = PromoteOutcome::kOffline;
+        return;
+    }
+    if (http.status < 200 || http.status >= 300 || created[0] == '\0') {
+        ESP_LOGW(kTag, "Todoist promote fail http=%d text=\"%s\"", http.status, preview);
+        event->promote = PromoteOutcome::kFailed;
+        return;
+    }
+    ESP_LOGI(kTag, "Todoist promote ok http=%d id=%.8s text=\"%s\"", http.status, created, preview);
+    // Marking complete refreshes the archive, which writes NVS. That cannot run on this
+    // PSRAM stack: disabling the flash cache would fault the stack.
+    struct PromoteDone {
+        char recording_id[64];
+        char request_id[40];
+        char todoist_id[48];
+    };
+    auto* done = static_cast<PromoteDone*>(heap_caps_calloc(1, sizeof(PromoteDone), kPsramCaps));
+    if (done == nullptr) {
+        event->promote = PromoteOutcome::kFailed;
+        return;
+    }
+    std::snprintf(done->recording_id, sizeof(done->recording_id), "%s", job.recording_id);
+    std::snprintf(done->request_id, sizeof(done->request_id), "%s", job.request_id);
+    std::snprintf(done->todoist_id, sizeof(done->todoist_id), "%s", created);
+    if (storage_service::Defer(
+            [](void* arg) {
+                auto* saved = static_cast<PromoteDone*>(arg);
+                if (saved == nullptr) {
+                    return;
+                }
+                (void)recording_archive_service::SetRecordingTodoistLink(
+                    saved->recording_id, saved->request_id, saved->todoist_id);
+                (void)recording_archive_service::MarkRecordingCompleted(saved->recording_id, true);
+                heap_caps_free(saved);
+            },
+            done) != ESP_OK) {
+        heap_caps_free(done);
+        event->promote = PromoteOutcome::kFailed;
+        return;
+    }
+    RefreshInbox(base, key, false, event);
+    event->promote = PromoteOutcome::kSent;
 }
 
 void Worker(void*)
@@ -981,6 +1134,10 @@ void Worker(void*)
                 event.message = enabled ? "Todoist: offline" : "Todoist: not set";
                 Notify(event);
             }
+            if ((jobs & kJobPromote) != 0) {
+                event.promote = enabled ? PromoteOutcome::kOffline : PromoteOutcome::kFailed;
+                Notify(event);
+            }
             continue;
         }
         if ((jobs & kJobTest) != 0) {
@@ -1006,7 +1163,11 @@ void Worker(void*)
         if ((jobs & kJobRefresh) != 0) {
             RefreshInbox(url, key, false, &event);
         }
-        if (event.test_finished || event.inbox_changed) {
+        if ((jobs & kJobPromote) != 0) {
+            RunPromote(url, key, &event);
+        }
+        if (event.test_finished || event.inbox_changed ||
+            event.promote != PromoteOutcome::kNone) {
             Notify(event);
         }
     }
@@ -1413,6 +1574,84 @@ void OnTranscriptSaved(const std::string& recording_id, const std::string& trans
     if (queued) {
         RequestJobs(kJobDrain);
     }
+}
+
+void RequestPromote(const std::string& recording_id, const std::string& text)
+{
+    if (recording_id.empty() || text.empty()) {
+        return;
+    }
+    if (!wifi_service::IsConnected() || PortalBlocks()) {
+        Event event = {};
+        event.promote = wifi_service::IsConnected() ? PromoteOutcome::kFailed
+                                                    : PromoteOutcome::kOffline;
+        Notify(event);
+        return;
+    }
+    recording_archive_service::RecordingMetadata metadata = {};
+    if (!recording_archive_service::ReadRecordingMetadata(recording_id, &metadata)) {
+        Event event = {};
+        event.promote = PromoteOutcome::kFailed;
+        Notify(event);
+        return;
+    }
+    if (!metadata.todoist_id.empty()) {
+        if (!metadata.completed) {
+            (void)recording_archive_service::MarkRecordingCompleted(recording_id, true);
+        }
+        Event event = {};
+        event.promote = PromoteOutcome::kSent;
+        Notify(event);
+        return;
+    }
+    std::string request_id = metadata.request_id;
+    if (request_id.empty()) {
+        request_id = MakeUuid();
+        // UI task, internal stack. A retry after reboot reuses this id and does not mint another.
+        if (!recording_archive_service::SetRecordingTodoistLink(recording_id, request_id, "")) {
+            Event event = {};
+            event.promote = PromoteOutcome::kFailed;
+            Notify(event);
+            return;
+        }
+    }
+    bool queued = false;
+    bool disabled = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (!EnabledLocked()) {
+            disabled = true;
+        } else if (s_promote == nullptr) {
+            s_promote = static_cast<PromoteSlot*>(
+                heap_caps_calloc(1, sizeof(PromoteSlot), kPsramCaps));
+        }
+        if (s_promote != nullptr) {
+            std::snprintf(s_promote->recording_id, sizeof(s_promote->recording_id), "%s",
+                          recording_id.c_str());
+            std::snprintf(s_promote->request_id, sizeof(s_promote->request_id), "%s",
+                          request_id.c_str());
+            const size_t n = std::min(text.size(), kMaxText);
+            std::memcpy(s_promote->text, text.data(), n);
+            s_promote->text[n] = '\0';
+            queued = s_promote->recording_id[0] != '\0' && s_promote->text[0] != '\0';
+        }
+    }
+    if (disabled) {
+        Event event = {};
+        event.promote = PromoteOutcome::kFailed;
+        Notify(event);
+        return;
+    }
+    char preview[40] = {};
+    TruncateText(text.c_str(), preview, sizeof(preview));
+    ESP_LOGI(kTag, "Todoist promote queued=%d text=\"%s\"", queued ? 1 : 0, preview);
+    if (!queued) {
+        Event event = {};
+        event.promote = PromoteOutcome::kFailed;
+        Notify(event);
+        return;
+    }
+    RequestJobs(kJobPromote);
 }
 
 void EnqueueClose(const std::string& todoist_id)

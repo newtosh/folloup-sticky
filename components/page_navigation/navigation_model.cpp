@@ -180,11 +180,15 @@ NavigationModel BuildNotesPageNavigationModel(int timeline_group_count)
     return model;
 }
 
-NavigationModel BuildTodosPageNavigationModel(int timeline_group_count)
+NavigationModel BuildTodosPageNavigationModel(int timeline_group_count, bool with_tabs)
 {
     NavigationModel model = {};
     model.scope = NavigationScope::kTodos;
 
+    if (with_tabs) {
+        AddItem(model, NavigationItemSection::kTodosPageTimelineGroups,
+                NavigationItemRole::kTodosPageTabs, 0);
+    }
     const int group_count = timeline_group_count > 0 ? timeline_group_count : 0;
     for (int index = 0; index < group_count; ++index) {
         AddItem(model, NavigationItemSection::kTodosPageTimelineGroups,

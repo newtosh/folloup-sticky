@@ -39,6 +39,11 @@ public:
     bool SetFocusIndex(int index);
     bool EnterFocusedGroup();
     bool ExitItemList();
+    bool EnterTabs();
+    bool ExitTabs();
+    bool TakeTabChanged();
+    void ShowTodoistTab();
+    bool show_tabs() const { return show_tabs_; }
     bool FocusGroupChip(int group_index);
     bool EnterGroupItem(int group_index, int item_index);
     bool FocusRecording(const std::string& recording_id, bool activate_item_list);
@@ -68,7 +73,12 @@ private:
         page_navigation::BuildTodosPageNavigationModel(0);
     page_navigation::RovingFocus focus_{navigation_model_.item_count, 0};
     page_navigation::RovingFocus item_focus_{0, 0};
+    page_navigation::RovingFocus tab_focus_{2, 0};
     std::vector<TimelineGroup> timeline_groups_ = {};
+    bool show_tabs_ = false;
+    bool tabs_active_ = false;
+    bool tab_changed_ = false;
+    int tab_index_ = 0;
     bool item_list_active_ = false;
     int active_group_index_ = -1;
     int visible_group_index_ = -1;
