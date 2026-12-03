@@ -28,12 +28,28 @@ struct ActionWheelView {
     WheelSlotView slots[8] = {};
 };
 
+enum class ActionWheelEditorMode : uint8_t {
+    kBrowse = 0,
+    kMenu,
+    kMoving,
+    kPicker,
+    kConfirm,
+};
+
 struct ActionWheelEditorView {
     bool open = false;
+    ActionWheelEditorMode mode = ActionWheelEditorMode::kBrowse;
     int focus = 0;
+    int menu_index = 0;
+    int confirm_index = 0;
+    int picker_focus = 0;
     int count = 0;
-    bool action[12] = {};
-    WheelSlotView rows[12] = {};
+    bool add_enabled = true;
+    WheelSlotView rows[9] = {};
+    int picker_count = 0;
+    WheelSlotView picker[9] = {};
+    const char* hint1 = "";
+    const char* hint2 = "";
 };
 
 void DrawActionWheel(uint8_t* framebuffer,

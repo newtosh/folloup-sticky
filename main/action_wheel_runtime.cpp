@@ -23,7 +23,6 @@ namespace {
 
 constexpr const char* kTag = "ActionWheel";
 constexpr int kMaxSlots = 8;
-constexpr int kActions = 4;
 
 struct Info {
     Slot slot;
@@ -58,9 +57,14 @@ bool s_fn_down = false;
 bool s_fn_long = false;
 int s_highlight = 0;
 int s_focus = 0;
-int s_anchor = 0;
+int s_menu = 0;
+int s_confirm = 0;
+int s_picker = 0;
 int s_count = 0;
 Slot s_slots[kMaxSlots] = {};
+Slot s_backup[kMaxSlots] = {};
+int s_backup_count = 0;
+epaper_ui::ActionWheelEditorMode s_mode = epaper_ui::ActionWheelEditorMode::kBrowse;
 
 const Info& InfoFor(Slot slot)
 {
@@ -317,16 +321,80 @@ epaper_ui::WheelSlotView ViewFor(Slot slot)
     return {project_assets::GetIcon(info.icon), info.name, info.detail};
 }
 
+void FillPicker(Slot* out, int* count)
+{
+    int n = 0;
+    const bool todoist = TodoistOn();
+    for (const Info& info : kCatalog) {
+        if (info.slot == Slot::kTodoist && !todoist) {
+            continue;
+        }
+        bool have = false;
+        for (int i = 0; i < s_count; ++i) {
+            if (s_slots[i] == info.slot) {
+                have = true;
+                break;
+            }
+        }
+        if (!have && n < 9) {
+            out[n++] = info.slot;
+        }
+    }
+    *count = n;
+}
+
+const char* Hint1(epaper_ui::ActionWheelEditorMode mode)
+{
+    using M = epaper_ui::ActionWheelEditorMode;
+    switch (mode) {
+        case M::kMenu:
+            return "Up/Down picks. BOOT runs.";
+        case M::kMoving:
+            return "Up/Down moves this row.";
+        case M::kPicker:
+            return "Up/Down moves. BOOT adds.";
+        case M::kConfirm:
+            return "BOOT removes. Double-click cancels.";
+        case M::kBrowse:
+        default:
+            return "Up/Down moves. BOOT opens.";
+    }
+}
+
+const char* Hint2(epaper_ui::ActionWheelEditorMode mode)
+{
+    using M = epaper_ui::ActionWheelEditorMode;
+    switch (mode) {
+        case M::kMenu:
+            return "Double-click cancels.";
+        case M::kMoving:
+            return "BOOT or center places it.";
+        case M::kPicker:
+            return "Double-click BOOT goes back.";
+        case M::kConfirm:
+            return "Back keeps the row.";
+        case M::kBrowse:
+        default:
+            return "Double-click BOOT goes back.";
+    }
+}
+
 void CopyViews(epaper_ui::ActionWheelView* wheel, epaper_ui::ActionWheelEditorView* editor)
 {
     Slot visible[kMaxSlots] = {};
     int visible_count = 0;
     int saved_count = 0;
     Slot saved[kMaxSlots] = {};
+    Slot picker[9] = {};
+    int picker_count = 0;
     bool open = false;
     bool editor_open = false;
     int highlight = 0;
     int focus = 0;
+    epaper_ui::ActionWheelEditorMode mode = epaper_ui::ActionWheelEditorMode::kBrowse;
+    int menu = 0;
+    int confirm = 0;
+    int picker_focus = 0;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         visible_count = VisibleSlots(visible);
@@ -334,10 +402,15 @@ void CopyViews(epaper_ui::ActionWheelView* wheel, epaper_ui::ActionWheelEditorVi
         for (int i = 0; i < saved_count; ++i) {
             saved[i] = s_slots[i];
         }
+        FillPicker(picker, &picker_count);
         open = s_open;
         editor_open = s_editor;
         highlight = s_highlight;
         focus = s_focus;
+        mode = s_mode;
+        menu = s_menu;
+        confirm = s_confirm;
+        picker_focus = s_picker;
     }
     wheel->open = open && !editor_open;
     wheel->count = visible_count;
@@ -346,21 +419,24 @@ void CopyViews(epaper_ui::ActionWheelView* wheel, epaper_ui::ActionWheelEditorVi
         wheel->slots[i] = ViewFor(visible[i]);
     }
     editor->open = editor_open;
+    editor->mode = mode;
     editor->focus = focus;
-    editor->count = saved_count + kActions;
-    for (int i = 0; i < saved_count && i < 12; ++i) {
+    editor->menu_index = menu;
+    editor->confirm_index = confirm;
+    editor->picker_focus = picker_focus;
+    editor->add_enabled = saved_count < kMaxSlots;
+    editor->count = saved_count + 1;
+    editor->hint1 = Hint1(mode);
+    editor->hint2 = Hint2(mode);
+    for (int i = 0; i < saved_count && i < 8; ++i) {
         editor->rows[i] = ViewFor(saved[i]);
-        editor->action[i] = false;
     }
-    static constexpr const char* kActionNames[kActions] = {
-        "Add slot", "Remove", "Move up", "Move down"};
-    for (int i = 0; i < kActions; ++i) {
-        const int row = saved_count + i;
-        if (row >= 12) {
-            break;
-        }
-        editor->rows[row] = {nullptr, kActionNames[i], ""};
-        editor->action[row] = true;
+    if (saved_count < 9) {
+        editor->rows[saved_count] = {nullptr, "Add slot", ""};
+    }
+    editor->picker_count = picker_count;
+    for (int i = 0; i < picker_count; ++i) {
+        editor->picker[i] = ViewFor(picker[i]);
     }
 }
 
@@ -393,85 +469,73 @@ void OpenWheelLocked()
     s_editor = false;
 }
 
-int EditorRowsLocked()
+int BrowseRowsLocked()
 {
-    return s_count + kActions;
+    return s_count + 1;
 }
 
-bool AddLocked()
+bool AddSlotLocked(Slot slot)
 {
     if (s_count >= kMaxSlots) {
         return false;
     }
-    for (const Info& info : kCatalog) {
-        bool have = false;
-        for (int i = 0; i < s_count; ++i) {
-            if (s_slots[i] == info.slot) {
-                have = true;
-                break;
-            }
-        }
-        if (!have) {
-            s_slots[s_count++] = info.slot;
-            s_anchor = s_count - 1;
-            s_focus = s_anchor;
-            return true;
+    for (int i = 0; i < s_count; ++i) {
+        if (s_slots[i] == slot) {
+            return false;
         }
     }
-    return false;
+    s_slots[s_count++] = slot;
+    s_focus = s_count - 1;
+    return true;
 }
 
-bool RemoveLocked()
+bool RemoveFocusLocked()
 {
-    if (s_count <= 1 || s_anchor < 0 || s_anchor >= s_count) {
+    if (s_count <= 1 || s_focus < 0 || s_focus >= s_count) {
         return false;
     }
-    for (int i = s_anchor; i < s_count - 1; ++i) {
+    for (int i = s_focus; i < s_count - 1; ++i) {
         s_slots[i] = s_slots[i + 1];
     }
     --s_count;
-    if (s_anchor >= s_count) {
-        s_anchor = s_count - 1;
-    }
-    if (s_focus >= EditorRowsLocked()) {
-        s_focus = EditorRowsLocked() - 1;
+    if (s_focus >= s_count) {
+        s_focus = s_count - 1;
     }
     return true;
 }
 
-bool MoveLocked(int delta)
+bool MoveFocusLocked(int delta)
 {
-    const int next = s_anchor + delta;
-    if (s_anchor < 0 || next < 0 || s_anchor >= s_count || next >= s_count) {
+    const int next = s_focus + delta;
+    if (s_focus < 0 || next < 0 || s_focus >= s_count || next >= s_count) {
         return false;
     }
-    const Slot swap = s_slots[s_anchor];
-    s_slots[s_anchor] = s_slots[next];
+    const Slot swap = s_slots[s_focus];
+    s_slots[s_focus] = s_slots[next];
     s_slots[next] = swap;
-    s_anchor = next;
+    s_focus = next;
     return true;
 }
 
-void ActivateEditorLocked()
+void BeginMoveLocked()
 {
-    if (s_focus < s_count) {
-        s_anchor = s_focus;
-        return;
+    s_backup_count = s_count;
+    for (int i = 0; i < s_count; ++i) {
+        s_backup[i] = s_slots[i];
     }
-    const int action = s_focus - s_count;
-    bool changed = false;
-    if (action == 0) {
-        changed = AddLocked();
-    } else if (action == 1) {
-        changed = RemoveLocked();
-    } else if (action == 2) {
-        changed = MoveLocked(-1);
-    } else if (action == 3) {
-        changed = MoveLocked(1);
+    s_mode = epaper_ui::ActionWheelEditorMode::kMoving;
+}
+
+void CancelMoveLocked()
+{
+    s_count = s_backup_count;
+    for (int i = 0; i < s_backup_count; ++i) {
+        s_slots[i] = s_backup[i];
     }
-    if (changed) {
-        QueueSaveLocked();
+    if (s_focus >= s_count) {
+        s_focus = s_count > 0 ? s_count - 1 : 0;
     }
+    s_mode = epaper_ui::ActionWheelEditorMode::kBrowse;
 }
 
 esp_err_t SendText(httpd_req_t* request, const char* type, const char* body)
@@ -605,7 +669,8 @@ void ShowEditor()
         s_open = false;
         s_editor = true;
         s_focus = 0;
-        s_anchor = 0;
+        s_menu = 0;
+        s_mode = epaper_ui::ActionWheelEditorMode::kBrowse;
     }
     RequestDraw(true);
 }
@@ -669,28 +734,122 @@ ButtonEffect HandleButton(const button_service::ButtonEventInfo& event)
     }
 
     if (s_editor) {
-        if ((up || down) && event.event == button_service::ButtonEvent::kPressDown) {
-            const int rows = EditorRowsLocked();
-            if (rows > 0) {
-                s_focus = (s_focus + (down ? 1 : rows - 1)) % rows;
-                if (s_focus < s_count) {
-                    s_anchor = s_focus;
-                }
+        using M = epaper_ui::ActionWheelEditorMode;
+        const bool press = event.event == button_service::ButtonEvent::kPressDown;
+        const bool click = boot && event.event == button_service::ButtonEvent::kSingleClick;
+        const bool back = boot && event.event == button_service::ButtonEvent::kDoubleClick;
+        const int step = down ? 1 : -1;
+
+        if (back) {
+            if (s_mode == M::kMoving) {
+                CancelMoveLocked();
+            } else if (s_mode == M::kBrowse) {
+                s_editor = false;
+                effect.kind = ButtonKind::kClose;
+                RequestDraw(true);
+                return effect;
+            } else {
+                s_mode = M::kBrowse;
+            }
+            effect.kind = ButtonKind::kClose;
+            RequestDraw(false);
+            return effect;
+        }
+        if (s_mode == M::kBrowse && (up || down) && press) {
+            const int rows = BrowseRowsLocked();
+            const int next = s_focus + step;
+            if (next >= 0 && next < rows) {
+                s_focus = next;
             }
             effect.kind = ButtonKind::kEat;
             RequestDraw(false);
             return effect;
         }
-        if (boot && event.event == button_service::ButtonEvent::kSingleClick) {
-            ActivateEditorLocked();
+        if (s_mode == M::kBrowse && click) {
+            if (s_focus < s_count) {
+                s_menu = 0;
+                s_mode = M::kMenu;
+            } else if (s_count < kMaxSlots) {
+                s_picker = 0;
+                s_mode = M::kPicker;
+            }
             effect.kind = ButtonKind::kEat;
             RequestDraw(false);
             return effect;
         }
-        if (boot && event.event == button_service::ButtonEvent::kDoubleClick) {
-            s_editor = false;
-            effect.kind = ButtonKind::kClose;
-            RequestDraw(true);
+        if (s_mode == M::kMenu && (up || down) && press) {
+            const int next = s_menu + step;
+            if (next >= 0 && next < 3) {
+                s_menu = next;
+            }
+            effect.kind = ButtonKind::kEat;
+            RequestDraw(false);
+            return effect;
+        }
+        if (s_mode == M::kMenu && click) {
+            if (s_menu == 0) {
+                BeginMoveLocked();
+            } else if (s_menu == 1) {
+                s_confirm = 0;
+                s_mode = M::kConfirm;
+            } else {
+                s_mode = M::kBrowse;
+            }
+            effect.kind = ButtonKind::kEat;
+            RequestDraw(false);
+            return effect;
+        }
+        if (s_mode == M::kMoving && (up || down) && press) {
+            MoveFocusLocked(step);
+            effect.kind = ButtonKind::kEat;
+            RequestDraw(false);
+            return effect;
+        }
+        if (s_mode == M::kMoving &&
+            (click || (fn && event.event == button_service::ButtonEvent::kSingleClick))) {
+            s_mode = M::kBrowse;
+            QueueSaveLocked();
+            effect.kind = ButtonKind::kEat;
+            RequestDraw(false);
+            return effect;
+        }
+        if (s_mode == M::kPicker && (up || down) && press) {
+            Slot picker[9] = {};
+            int picker_count = 0;
+            FillPicker(picker, &picker_count);
+            const int next = s_picker + step;
+            if (next >= 0 && next < picker_count) {
+                s_picker = next;
+            }
+            effect.kind = ButtonKind::kEat;
+            RequestDraw(false);
+            return effect;
+        }
+        if (s_mode == M::kPicker && click) {
+            Slot picker[9] = {};
+            int picker_count = 0;
+            FillPicker(picker, &picker_count);
+            if (s_picker >= 0 && s_picker < picker_count && AddSlotLocked(picker[s_picker])) {
+                QueueSaveLocked();
+            }
+            s_mode = M::kBrowse;
+            effect.kind = ButtonKind::kEat;
+            RequestDraw(false);
+            return effect;
+        }
+        if (s_mode == M::kConfirm && (up || down) && press) {
+            s_confirm = s_confirm == 0 ? 1 : 0;
+            effect.kind = ButtonKind::kEat;
+            RequestDraw(false);
+            return effect;
+        }
+        if (s_mode == M::kConfirm && click) {
+            if (s_confirm == 0 && RemoveFocusLocked()) {
+                QueueSaveLocked();
+            }
+            s_mode = M::kBrowse;
+            effect.kind = ButtonKind::kEat;
+            RequestDraw(false);
             return effect;
         }
         if (boot && (event.event == button_service::ButtonEvent::kPressDown ||
@@ -700,17 +859,12 @@ ButtonEffect HandleButton(const button_service::ButtonEventInfo& event)
         }
         if (boot && event.event == button_service::ButtonEvent::kLongPressStart) {
             s_editor = false;
+            s_mode = M::kBrowse;
             effect.kind = ButtonKind::kRecord;
             RequestDraw(true);
             return effect;
         }
-        if (down && event.event == button_service::ButtonEvent::kLongPressStart) {
-            s_editor = false;
-            effect.kind = ButtonKind::kClose;
-            RequestDraw(true);
-            return effect;
-        }
-        if (up || down || fn) {
+        if (up || down || fn || boot) {
             effect.kind = ButtonKind::kEat;
             return effect;
         }
