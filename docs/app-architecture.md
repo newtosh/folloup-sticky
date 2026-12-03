@@ -302,7 +302,9 @@ Screens (`ScreenId`):
 - `kSummarize` — summary cards. Ideas stay on the Notes page.
 - `kNotes`, `kTodos`, `kFollowUp` — recording timelines (two-level: date-group
   chips → an entered, scrollable item list) built on the `timeline_list`
-  primitive and `timeline_format` (the "Today"/absolute-date labels).
+  primitive and `timeline_format` (the "Today"/absolute-date labels). When
+  Todoist is on, Todos adds a Todoist / Todos segment like Summarize. Promote
+  posts a local todo through quick-add, marks it complete, and keeps the recording.
 - `kDetails` — a single recording's details with an entered transcript scroll
   container.
 - `kSettings` (WiFi/AP toggles, Format SD, "Manual" onboarding), `kWifi`,

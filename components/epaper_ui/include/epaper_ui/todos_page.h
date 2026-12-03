@@ -19,6 +19,14 @@ struct TodosPageState {
     bool task_detail = false;
     // 0 = Complete, 1 = Back.
     int task_detail_focus = 0;
+    // Summarize-style segment. Hidden when Todoist is off.
+    bool show_tabs = false;
+    int tab_index = 0;
+    bool tabs_focused = false;
+    bool tabs_active = false;
+    // Confirm before posting a local todo. 0 = Send, 1 = Back.
+    bool promote_confirm = false;
+    int promote_focus = 0;
 
     bool operator==(const TodosPageState& other) const = default;
 };

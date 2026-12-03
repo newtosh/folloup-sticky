@@ -1917,6 +1917,23 @@ void HandleTodoistEvent(const todoist_service::Event& event, void*)
     if (event.inbox_changed && ScreenActiveForRefresh(display_service::ScreenId::kHome)) {
         (void)dashboard_page_runtime::SyncFromService(true);
     }
+    if (event.promote == todoist_service::PromoteOutcome::kSent) {
+        epaper_ui::ToastState toast = {};
+        toast.visible = true;
+        toast.body_text = "Sent to Todoist";
+        (void)overlay_runtime::ShowToastForDuration(toast, 2500);
+        todos_page_runtime::ShowTodoistTab();
+    } else if (event.promote == todoist_service::PromoteOutcome::kOffline) {
+        epaper_ui::ToastState toast = {};
+        toast.visible = true;
+        toast.body_text = "Offline. Todo kept.";
+        (void)overlay_runtime::ShowToastForDuration(toast, 2500);
+    } else if (event.promote == todoist_service::PromoteOutcome::kFailed) {
+        epaper_ui::ToastState toast = {};
+        toast.visible = true;
+        toast.body_text = "Could not send. Todo kept.";
+        (void)overlay_runtime::ShowToastForDuration(toast, 2500);
+    }
     if (ScreenActiveForRefresh(display_service::ScreenId::kSettings)) {
         (void)SyncSettingsPageState(true);
     }
