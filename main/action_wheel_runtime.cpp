@@ -39,7 +39,7 @@ constexpr Info kCatalog[] = {
     {Slot::kSummarize, "summarize", "Summarize", "AI Summary", EmbeddedIconId::kSummarize},
     {Slot::kSettings, "settings", "Settings", "Setup", EmbeddedIconId::kSettings},
     {Slot::kHome, "home", "Home", "Today", EmbeddedIconId::kHome},
-    {Slot::kNotes, "notes", "Notes", "Your notes", EmbeddedIconId::kFolder},
+    {Slot::kNotes, "notes", "Notes", "Your notes", EmbeddedIconId::kNotepad},
     {Slot::kFollowUp, "followup", "Follow up", "Pinned", EmbeddedIconId::kPin},
     {Slot::kSticky, "sticky", "Sticky", "A sticky", EmbeddedIconId::kSticky},
 };

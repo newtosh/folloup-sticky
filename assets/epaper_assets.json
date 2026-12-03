@@ -257,6 +257,10 @@
     {
       "path": "assets/icons/summarize.png",
       "symbol": "kSummarize"
+    },
+    {
+      "path": "assets/icons/notepad.png",
+      "symbol": "kNotepad"
     }
   ],
   "footer_icons": [],

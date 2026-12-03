@@ -24,3 +24,13 @@ Action wheel move marker
            (unmodified copy in assets/icons/source/phosphor/caret-up-down.svg)
   License: MIT License, Copyright (c) 2020-2024 Phosphor Icons
   Changes: rasterized to a 22x22 1-bit bitmap and drawn inverted (white) on the grabbed row.
+
+Notes icon
+  File:    assets/icons/notepad.png
+           (embedded as kNotepad in components/project_assets/generated_epaper_icons.cpp)
+  Source:  Phosphor icons "notepad", Regular
+           https://github.com/phosphor-icons/core/blob/main/assets/regular/notepad.svg
+           (unmodified copy in assets/icons/source/phosphor/notepad.svg)
+  License: MIT License, Copyright (c) 2020-2024 Phosphor Icons
+  Changes: rasterized to a 36x36 1-bit bitmap, thresholded without dithering.
+           The wheel satellite scales that bitmap to 46. Sticky stays the folded page.

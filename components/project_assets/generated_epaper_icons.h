@@ -67,6 +67,7 @@ extern const EmbeddedImageAsset kSpeaker;
 extern const EmbeddedImageAsset kSpeakerMuted;
 extern const EmbeddedImageAsset kTodoist;
 extern const EmbeddedImageAsset kSummarize;
+extern const EmbeddedImageAsset kNotepad;
 
 }  // namespace epaper_icons
 

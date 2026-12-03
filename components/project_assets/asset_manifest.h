@@ -71,6 +71,7 @@ enum class EmbeddedIconId : uint8_t {
     kSpeakerMuted,
     kTodoist,
     kSummarize,
+    kNotepad,
 };
 
 enum class EmbeddedFooterIconId : uint8_t {
