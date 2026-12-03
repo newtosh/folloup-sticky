@@ -239,6 +239,10 @@ page_actions::FocusMoveOutcome MoveFocus(int delta)
             return result;
         }
         old_footer = FooterItemForFocusIndex(s_coordinator->focus().index());
+        if (s_coordinator->info_open()) {
+            result.handled = true;
+            return result;
+        }
         result = settings_page_interactions::HandleMoveFocus(*s_coordinator, delta);
         if (!result.handled) {
             return result;
@@ -357,6 +361,44 @@ bool RequestParentSection()
     s_pending_section = parent;
     s_pending_focus_action = SettingsPageCoordinator::ActionOpening(section);
     return true;
+}
+
+bool SetInfoOpen(bool open)
+{
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (!ReadyLocked() || s_coordinator->section() != SettingsSection::kRoot) {
+            return false;
+        }
+        if (s_coordinator->info_open() == open) {
+            return false;
+        }
+        s_coordinator->set_info_open(open);
+        changed = true;
+    }
+    if (changed) {
+        (void)UpdateDisplayStateAndRequestRefresh(display_service::RefreshMode::kPartial);
+    }
+    return changed;
+}
+
+bool ToggleInfoBox()
+{
+    bool open = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (!ReadyLocked() || s_coordinator->section() != SettingsSection::kRoot) {
+            return false;
+        }
+        open = !s_coordinator->info_open();
+    }
+    return SetInfoOpen(open);
+}
+
+bool CloseInfoBox()
+{
+    return SetInfoOpen(false);
 }
 
 SettingsSection CurrentSection()

@@ -151,6 +151,83 @@ int DrawButtonEntry(const Canvas& canvas, int y, const SettingsEntryState& entry
     return y + style.height + design::spacing::k4;
 }
 
+constexpr int kInfoSize = 32;
+constexpr int kInfoGap = 12;
+constexpr int kBodyLine = 28;
+constexpr int kBoxPad = 14;
+
+void FillDisk(const Canvas& canvas, int cx, int cy, int radius, uint8_t tone, int inner)
+{
+    const int outer = radius * radius;
+    const int hole = inner > 0 ? inner * inner : -1;
+    for (int dy = -radius; dy <= radius; ++dy) {
+        for (int dx = -radius; dx <= radius; ++dx) {
+            const int distance = dx * dx + dy * dy;
+            if (distance > outer || (hole >= 0 && distance < hole)) {
+                continue;
+            }
+            canvas.Fill({cx + dx, cy + dy, 1, 1}, tone);
+        }
+    }
+}
+
+void DrawInfoIcon(const Canvas& canvas, int x, int y, bool selected)
+{
+    const int cx = x + (kInfoSize / 2);
+    const int cy = y + (kInfoSize / 2);
+    const int radius = (kInfoSize / 2) - 1;
+    if (selected) {
+        FillDisk(canvas, cx, cy, radius, design::color::kBlack, 0);
+    } else {
+        FillDisk(canvas, cx, cy, radius, design::color::kBlack, radius - 2);
+    }
+    const uint8_t ink = selected ? design::color::kWhite : design::color::kBlack;
+    canvas.Fill({cx - 2, y + 7, 4, 4}, ink);
+    canvas.Fill({cx - 2, y + 14, 4, 11}, ink);
+}
+
+int VersionY(int footer_top)
+{
+    return footer_top - kBodyLine - LineHeight(design::TypographyRole::kLabelSmall);
+}
+
+int InfoY(int footer_top)
+{
+    return VersionY(footer_top) - kInfoGap - kInfoSize;
+}
+
+void DrawInfoBox(const Canvas& canvas, int portrait_width, int footer_top)
+{
+    const auto key_role = design::TypographyRole::kLabelSmallBold;
+    const auto action_role = design::TypographyRole::kLabelSmall;
+    const char* keys[] = {"Up/Down", "BOOT", "Double-click"};
+    const char* actions[] = {"Move", "Open", "Back / Home"};
+    const int line = LineHeight(key_role);
+    const int box_h = (kBoxPad * 2) + (line * 3);
+    const int box_bottom = VersionY(footer_top) - design::spacing::k8;
+    const int box_top = box_bottom - box_h;
+    const int left = kSideInset;
+    const int width = std::max(0, portrait_width - (2 * kSideInset));
+    canvas.Fill({left, box_top, width, box_h}, design::color::kBlack);
+    canvas.Fill({left + 2, box_top + 2, width - 4, box_h - 4}, design::color::kWhite);
+
+    const int icon_y = box_top + ((box_h - kInfoSize) / 2);
+    DrawInfoIcon(canvas, left + kBoxPad, icon_y, true);
+
+    int key_w = 0;
+    for (const char* key : keys) {
+        key_w = std::max(key_w, MeasureText(key_role, key));
+    }
+    const int key_x = left + kBoxPad + kInfoSize + kBoxPad;
+    const int action_x = key_x + key_w + kBoxPad;
+    int y = box_top + kBoxPad;
+    for (int i = 0; i < 3; ++i) {
+        canvas.Text(key_x, y, keys[i], key_role, design::color::kBlack);
+        canvas.Text(action_x, y, actions[i], action_role, design::color::kBlack);
+        y += line;
+    }
+}
+
 int DrawStorage(const Canvas& canvas, int y, const SdStatusState& storage)
 {
     SdStatusStyle style = {};
@@ -181,16 +258,13 @@ void DrawSettingsPage(uint8_t* framebuffer,
                   status_bar_state);
 
     const int footer_top = design::FooterTop(portrait_height);
-    // Hint, then the version line above it. Both sit above the footer and are not rows.
     int content_bottom = footer_top - design::spacing::k8;
-    if (!state.footer_hint.empty()) {
-        canvas.Text(kSideInset, footer_top - 28, state.footer_hint, kNoteRole, design::color::kBlack);
-        content_bottom = footer_top - 36;
-    }
-    if (!state.version_text.empty()) {
-        canvas.Text(kSideInset, footer_top - 52, state.version_text,
-                    design::TypographyRole::kLabelSmall, design::color::kBlack);
-        content_bottom = footer_top - 60;
+    if (state.show_info) {
+        content_bottom = InfoY(footer_top) - design::spacing::k8;
+    } else if (!state.footer_hint.empty()) {
+        canvas.Text(kSideInset, footer_top - kBodyLine, state.footer_hint, kNoteRole,
+                    design::color::kBlack);
+        content_bottom = footer_top - kBodyLine - design::spacing::k8;
     }
 
     int y = DrawPageTitle(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
@@ -228,6 +302,17 @@ void DrawSettingsPage(uint8_t* framebuffer,
                 y = DrawStorage(canvas, y, state.storage_status);
                 break;
         }
+    }
+
+    if (state.show_info && !state.version_text.empty()) {
+        const int version_w = MeasureText(design::TypographyRole::kLabelSmall, state.version_text);
+        canvas.Text(portrait_width - kSideInset - version_w, VersionY(footer_top), state.version_text,
+                    design::TypographyRole::kLabelSmall, design::color::kBlack);
+    }
+    if (state.show_info && state.info_open) {
+        DrawInfoBox(canvas, portrait_width, footer_top);
+    } else if (state.show_info) {
+        DrawInfoIcon(canvas, kSideInset, InfoY(footer_top), state.info_selected);
     }
 
     DrawGlobalFooter(framebuffer, raw_width, raw_height, portrait_width, portrait_height,

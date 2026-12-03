@@ -74,6 +74,7 @@ enum class NavigationItemRole : uint8_t {
     // (item_index = the entry's index in the page's row table).
     kSettingsBack,
     kSettingsListItem,
+    kSettingsInfo,
     kWifiPageBack,
     kTimePageBack,
     kTodosPageTabs,

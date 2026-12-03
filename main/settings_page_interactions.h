@@ -30,6 +30,7 @@ enum class ActivateIntent : uint8_t {
     kTestTodoist,
     kShutDown,
     kShowActionWheel,
+    kToggleInfo,
     kRefresh,  // the page changed in place (e.g. "Clear key" armed): redraw it
 };
 
@@ -62,6 +63,7 @@ struct ActivateCallbacks {
     std::function<void()> test_todoist;
     std::function<void()> shut_down;
     std::function<void()> show_action_wheel;
+    std::function<void()> toggle_info;
     std::function<void()> refresh;
 };
 

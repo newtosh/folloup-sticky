@@ -96,6 +96,8 @@ public:
     // the page disarms it.
     bool clear_key_armed() const { return clear_key_armed_; }
     void set_clear_key_armed(bool armed) { clear_key_armed_ = armed; }
+    bool info_open() const { return info_open_; }
+    void set_info_open(bool open) { info_open_ = open; }
 
     void BuildState(const SettingsInputs& inputs, epaper_ui::SettingsPageState* out) const;
 
@@ -115,6 +117,7 @@ private:
     mutable char version_[32] = {};
     SettingsSection section_ = SettingsSection::kRoot;
     bool clear_key_armed_ = false;
+    bool info_open_ = false;
     page_navigation::NavigationModel navigation_model_ =
         page_navigation::BuildSettingsPageNavigationModel(false, nullptr, 0, false);
     page_navigation::RovingFocus focus_{navigation_model_.item_count, 0};

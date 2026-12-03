@@ -248,7 +248,17 @@ page_navigation::NavigationModel BuildModel(SettingsSection section)
         }
     }
     const bool landing = section == SettingsSection::kRoot;
-    return page_navigation::BuildSettingsPageNavigationModel(!landing, indexes, count, !landing);
+    page_navigation::NavigationModel model =
+        page_navigation::BuildSettingsPageNavigationModel(!landing, indexes, count, !landing);
+    if (landing) {
+        model.items.push_back({
+            .section = page_navigation::NavigationItemSection::kSettingsPageMenu,
+            .role = page_navigation::NavigationItemRole::kSettingsInfo,
+            .item_index = 0,
+        });
+        model.item_count = static_cast<int>(model.items.size());
+    }
+    return model;
 }
 
 void Copy(char* out, std::string_view text)
@@ -494,6 +504,7 @@ void SettingsPageCoordinator::Show(SettingsSection section, SettingsAction focus
 {
     section_ = section;
     clear_key_armed_ = false;
+    info_open_ = false;
     navigation_model_ = BuildModel(section);
 
     // A new page opens on its first row (one UP reaches the back chevron); returning to a parent
@@ -572,10 +583,12 @@ void SettingsPageCoordinator::BuildState(const SettingsInputs& inputs,
     out->footer_hint = {};
     out->version_text = {};
     if (section_ == SettingsSection::kRoot) {
-        out->footer_hint = "BOOT opens. Double-click goes home.";
         const esp_app_desc_t* app = esp_app_get_description();
         Copy(version_, app != nullptr ? app->version : "unknown");
         out->version_text = version_;
+        out->show_info = true;
+        out->info_selected = IsRoleFocused(page_navigation::NavigationItemRole::kSettingsInfo);
+        out->info_open = info_open_;
     } else if (section_ == SettingsSection::kConnectGroup ||
                section_ == SettingsSection::kDeviceGroup ||
                section_ == SettingsSection::kSystemGroup) {

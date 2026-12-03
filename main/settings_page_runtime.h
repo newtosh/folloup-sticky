@@ -40,6 +40,11 @@ void RequestSection(SettingsSection section, SettingsAction focus_action = Setti
 // that opened this sub-page). Returns false at the root, which has no parent inside Settings.
 bool RequestParentSection();
 
+// Landing info box. Toggle is BOOT on the icon. Close is double-click, and it does not
+// also leave Settings. Both return whether the box changed.
+bool ToggleInfoBox();
+bool CloseInfoBox();
+
 SettingsSection CurrentSection();
 
 }  // namespace settings_page_runtime

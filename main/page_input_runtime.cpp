@@ -354,6 +354,7 @@ ButtonResult ApplySettingsActivateResult(const settings_page_interactions::Activ
     // Same confirm dialog as a 1 s power-key press; confirming runs the verified PMIC soft-off.
     callbacks.shut_down = []() { (void)overlay_runtime::ShowShutdownModal(); };
     callbacks.show_action_wheel = []() { action_wheel_runtime::ShowEditor(); };
+    callbacks.toggle_info = []() { (void)settings_page_runtime::ToggleInfoBox(); };
     callbacks.toggle_wifi = []() {
         const wifi_service::UiState state = wifi_service::GetUiState();
         wifi_service::SetWifiEnabled(!state.wifi_enabled);
@@ -1654,8 +1655,10 @@ bool ExitActiveControlForCurrentScreen()
             return ApplyWifiSecondaryActivateResult(
                        wifi_page_runtime::SecondaryActivateFocusedItem())
                 .handled;
+        case display_service::ScreenId::kSettings:
+            return settings_page_runtime::CloseInfoBox();
         default:
-            // Home, Settings, Time, Onboarding: flat pages with no entered state.
+            // Home, Time, Onboarding: flat pages with no entered state.
             return false;
     }
 }
