@@ -76,6 +76,7 @@ constexpr EntryDef kRootEntries[] = {
     {kRow, "Time & sleep", SettingsAction::kOpenTimeSleep, Value::kClock},
     {kRow, "Power & battery", SettingsAction::kOpenPower, Value::kBatterySummary},
     {kRow, "Sound", SettingsAction::kOpenSound, Value::kSoundOnOff},
+    {kRow, "Action wheel", SettingsAction::kOpenActionWheel},
     {kHeader, "System"},
     {kRow, "Storage", SettingsAction::kOpenStorage, Value::kStorageFree},
     {kRow, "About & help", SettingsAction::kOpenAbout, Value::kFirmware},
@@ -213,7 +214,8 @@ bool OpensPage(SettingsAction action)
 {
     return SettingsPageCoordinator::SectionOpenedBy(action) != SettingsSection::kRoot ||
            action == SettingsAction::kOpenWifiNetwork ||
-           action == SettingsAction::kOpenTimeSetting || action == SettingsAction::kShowTutorial;
+           action == SettingsAction::kOpenTimeSetting || action == SettingsAction::kShowTutorial ||
+           action == SettingsAction::kOpenActionWheel;
 }
 
 page_navigation::NavigationModel BuildModel(SettingsSection section)

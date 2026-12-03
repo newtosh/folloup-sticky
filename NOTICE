@@ -14,3 +14,23 @@ Footer speaker (mute) icons
            not in Lucide's Feather-derived MIT list). Full text: assets/icons/source/lucide/LICENSE
   Changes: rasterized to a 36x36 1-bit bitmap (padding and stroke width adjusted, thresholded
            without dithering) by scripts/render_lucide_icons.py.
+
+Action wheel move marker
+  File:    assets/icons/caret-up-down.png
+           (embedded next to the MOVE label in components/epaper_ui/action_wheel.cpp)
+  Source:  Phosphor icons "caret-up-down", Regular, codepoint U+E140
+           https://phosphoricons.com/?q=up+down
+           https://github.com/phosphor-icons/core/blob/main/assets/regular/caret-up-down.svg
+           (unmodified copy in assets/icons/source/phosphor/caret-up-down.svg)
+  License: MIT License, Copyright (c) 2020-2024 Phosphor Icons
+  Changes: rasterized to a 22x22 1-bit bitmap and drawn inverted (white) on the grabbed row.
+
+Notes icon
+  File:    assets/icons/notepad.png
+           (embedded as kNotepad in components/project_assets/generated_epaper_icons.cpp)
+  Source:  Phosphor icons "notepad", Regular
+           https://github.com/phosphor-icons/core/blob/main/assets/regular/notepad.svg
+           (unmodified copy in assets/icons/source/phosphor/notepad.svg)
+  License: MIT License, Copyright (c) 2020-2024 Phosphor Icons
+  Changes: rasterized to a 36x36 1-bit bitmap, thresholded without dithering.
+           The wheel satellite scales that bitmap to 46. Sticky stays the folded page.

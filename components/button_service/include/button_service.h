@@ -24,12 +24,11 @@ enum class ButtonEvent {
     kLongPressUp,
 };
 
-// Either of the two non-navigation keys confirms/selects, matching the reference
-// firmware where the BOOT and FN buttons both drive primary activation. Recording
-// stays exclusive to kAction and the lock screen exclusive to kFunction.
+// BOOT confirms. The rocker center used to as well; a center press no longer
+// selects. Recording stays exclusive to kAction.
 inline bool IsPrimaryButton(ButtonId button)
 {
-    return button == ButtonId::kAction || button == ButtonId::kFunction;
+    return button == ButtonId::kAction;
 }
 
 struct ButtonEventInfo {

@@ -105,6 +105,14 @@ esp_err_t SetCardModalState(const epaper_ui::CardModalState& state);
 esp_err_t SetSelectModalState(const epaper_ui::SelectModalState& state);
 esp_err_t SetToastState(const epaper_ui::ToastState& state);
 esp_err_t SetStickyNoteState(const epaper_ui::StickyNoteState& state);
+// Drawn after the other overlays. Null skips it. Set once, before the first paint
+// that can show the action wheel.
+using ExtraOverlayDraw = void (*)(uint8_t* framebuffer,
+                                  int raw_width,
+                                  int raw_height,
+                                  int portrait_width,
+                                  int portrait_height);
+void SetExtraOverlayDraw(ExtraOverlayDraw draw);
 // The optional `source` tag names what invoked the refresh; it is echoed in the
 // "Display command requested" log to make refresh provenance traceable.
 esp_err_t SetCurrentScreen(ScreenId screen,

@@ -69,6 +69,9 @@ enum class EmbeddedIconId : uint8_t {
     kWifiConfig,
     kSpeaker,
     kSpeakerMuted,
+    kTodoist,
+    kSummarize,
+    kNotepad,
 };
 
 enum class EmbeddedFooterIconId : uint8_t {

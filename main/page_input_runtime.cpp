@@ -8,6 +8,7 @@
 #include "gemini_service.h"
 #include "todoist_service.h"
 
+#include "action_wheel_runtime.h"
 #include "dashboard_page_interactions.h"
 #include "dashboard_page_runtime.h"
 #include "details_page_interactions.h"
@@ -352,6 +353,7 @@ ButtonResult ApplySettingsActivateResult(const settings_page_interactions::Activ
     };
     // Same confirm dialog as a 1 s power-key press; confirming runs the verified PMIC soft-off.
     callbacks.shut_down = []() { (void)overlay_runtime::ShowShutdownModal(); };
+    callbacks.show_action_wheel = []() { action_wheel_runtime::ShowEditor(); };
     callbacks.toggle_wifi = []() {
         const wifi_service::UiState state = wifi_service::GetUiState();
         wifi_service::SetWifiEnabled(!state.wifi_enabled);

@@ -39,6 +39,7 @@ enum class SettingsAction : uint8_t {
     kOpenSound,
     kOpenStorage,
     kOpenAbout,
+    kOpenActionWheel,
     kOpenWifiNetwork,
     kOpenTimeSetting,
     kToggleWifi,
