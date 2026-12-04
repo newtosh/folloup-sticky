@@ -819,11 +819,31 @@ recording_session_service::Context BuildRecordingSessionContext()
     return context;
 }
 
-epaper_ui::SelectModalState BuildRecordingTagSelectModalState()
+epaper_ui::SelectModalState BuildRecordingTagSelectModalState(
+    const recording_session_service::Snapshot& snapshot)
 {
     epaper_ui::SelectModalState state = {};
     state.visible = true;
     state.title_text = "Save recording as";
+    // The session event handler runs while the session mutex is held, so this
+    // reads the snapshot it was given instead of calling GetSnapshot.
+    if (snapshot.stop_reason == recording_service::StopReason::kMaxDuration) {
+        const uint32_t total_seconds = snapshot.max_recording_ms / 1000U;
+        const uint32_t minutes = total_seconds / 60U;
+        const uint32_t seconds = total_seconds % 60U;
+        char title[40];
+        if (seconds == 0) {
+            std::snprintf(title, sizeof(title), "Stopped at %lu min limit",
+                          static_cast<unsigned long>(minutes));
+        } else {
+            std::snprintf(title, sizeof(title), "Stopped at %lu:%02lu limit",
+                          static_cast<unsigned long>(minutes),
+                          static_cast<unsigned long>(seconds));
+        }
+        state.title_text = title;
+    } else if (snapshot.stop_reason == recording_service::StopReason::kError) {
+        state.title_text = "Stopped, memory full";
+    }
     state.selected_index = 0;
     for (const auto& option : recording_session_service::TagOptions()) {
         state.items.push_back({
@@ -926,7 +946,8 @@ void HandleRecordingSessionEvent(const recording_session_service::Event& event, 
         case recording_session_service::Phase::kAwaitingTagSelection: {
             time_page_runtime::ClearPendingSelectModal();
             const esp_err_t err =
-                overlay_runtime::ShowSelectModal(BuildRecordingTagSelectModalState());
+                overlay_runtime::ShowSelectModal(
+                    BuildRecordingTagSelectModalState(event.snapshot));
             FlushOverlayFeedback();
             if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
                 ESP_LOGW(kTag, "Show recording select modal failed: %s", esp_err_to_name(err));

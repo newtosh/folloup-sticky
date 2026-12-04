@@ -109,7 +109,9 @@ using PsramVector = std::vector<T, PsramAllocator<T>>;
 class RecordedClip {
 public:
     using Chunk = PsramVector<int16_t>;
-    using ChunkList = std::vector<Chunk>;
+    // The index lives in PSRAM. A 3 minute clip is ~700 chunks, and the default
+    // allocator would keep that array in internal RAM.
+    using ChunkList = std::vector<Chunk, PsramAllocator<Chunk>>;
 
     RecordedClip(uint32_t sample_rate_hz, size_t sample_count, ChunkList chunks);
 

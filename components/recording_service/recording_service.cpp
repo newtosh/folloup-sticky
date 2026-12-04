@@ -22,7 +22,11 @@ namespace {
 
 constexpr const char* kTag = "RecordingService";
 constexpr uint32_t kPrerollMs = 1000;
-constexpr uint32_t kMaxRecordingMs = 10000;
+// 16 kHz mono s16 is 32 KB/s. The clip stays in PSRAM until the user tags or
+// discards it, and this part has 8 MB. 3 minutes is 5.5 MB, which leaves room
+// for the log ring, task stacks, and other buffers. The capture task stops
+// here on its own; the tag menu says the limit was reached.
+constexpr uint32_t kMaxRecordingMs = 3 * 60 * 1000;
 constexpr size_t kCaptureChunkSamples = 480;
 constexpr size_t kClipChunkSamples = 4096;
 constexpr uint32_t kCaptureTaskStackWords = 4096;
@@ -30,6 +34,10 @@ constexpr uint32_t kCaptureTaskStackWords = 4096;
 // The ES8311 codec captures at a single duplex rate; recordings and the Gemini
 // uplink are 16 kHz, so no resampling is needed.
 constexpr uint32_t kSampleRateHz = 16000;
+static_assert((static_cast<uint64_t>(kSampleRateHz) * kMaxRecordingMs / 1000ULL) *
+                      sizeof(int16_t) <=
+                  6ULL * 1024ULL * 1024ULL,
+              "recorded clip must stay under 6MB so 8MB PSRAM keeps headroom");
 
 // Owned by the board (waveshare_board::GetAudioCodec); the recording service only
 // borrows it for input capture.
@@ -122,6 +130,13 @@ private:
     PsramVector<int16_t> samples_;
 };
 
+size_t MaxRecordingSamples();
+
+struct AppendResult {
+    size_t appended = 0;
+    bool out_of_memory = false;
+};
+
 class ClipBuffer {
 public:
     void Clear()
@@ -130,15 +145,40 @@ public:
         sample_count_ = 0;
     }
 
-    size_t Append(const int16_t* samples, size_t sample_count, size_t max_samples)
+    // One allocation for the whole chunk index, so later PCM slabs do not also
+    // grow an internal-RAM array. False means PSRAM could not hold the index.
+    bool EnsureIndex()
     {
+        const size_t need =
+            (MaxRecordingSamples() + kClipChunkSamples - 1) / kClipChunkSamples;
+        if (chunks_.capacity() >= need) {
+            return true;
+        }
+        const size_t bytes = need * sizeof(RecordedClip::Chunk);
+        if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) < bytes + 256) {
+            return false;
+        }
+        chunks_.reserve(need);
+        return true;
+    }
+
+    AppendResult Append(const int16_t* samples, size_t sample_count, size_t max_samples)
+    {
+        AppendResult result;
         if (samples == nullptr || sample_count == 0 || sample_count_ >= max_samples) {
-            return 0;
+            return result;
         }
 
-        size_t appended = 0;
-        while (appended < sample_count && sample_count_ < max_samples) {
+        while (result.appended < sample_count && sample_count_ < max_samples) {
             if (chunks_.empty() || chunks_.back().size() == kClipChunkSamples) {
+                // 8KB PCM slab plus the heap header. Stop before the allocator
+                // aborts, so the samples already captured can still be saved.
+                constexpr size_t kChunkBytes = kClipChunkSamples * sizeof(int16_t);
+                if (chunks_.size() >= chunks_.capacity() ||
+                    heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) < kChunkBytes + 256) {
+                    result.out_of_memory = true;
+                    return result;
+                }
                 chunks_.emplace_back();
                 chunks_.back().reserve(kClipChunkSamples);
             }
@@ -146,28 +186,30 @@ public:
             auto& chunk = chunks_.back();
             const size_t chunk_space = kClipChunkSamples - chunk.size();
             const size_t total_space = max_samples - sample_count_;
-            const size_t to_copy = std::min({sample_count - appended, chunk_space, total_space});
-            chunk.insert(chunk.end(), samples + appended, samples + appended + to_copy);
-            appended += to_copy;
+            const size_t to_copy =
+                std::min({sample_count - result.appended, chunk_space, total_space});
+            chunk.insert(chunk.end(), samples + result.appended,
+                         samples + result.appended + to_copy);
+            result.appended += to_copy;
             sample_count_ += to_copy;
         }
-        return appended;
+        return result;
     }
 
     RecordedClipPtr Finalize(uint32_t sample_rate_hz)
     {
-        RecordedClip::ChunkList chunks;
-        chunks.reserve(chunks_.size());
-        for (auto& chunk : chunks_) {
-            chunks.push_back(std::move(chunk));
-        }
-        return std::make_shared<RecordedClip>(sample_rate_hz, sample_count_, std::move(chunks));
+        const size_t samples = sample_count_;
+        sample_count_ = 0;
+        // Move the index. Copying it would allocate a second PSRAM array while
+        // the take is already at its largest.
+        RecordedClip::ChunkList chunks = std::move(chunks_);
+        return std::make_shared<RecordedClip>(sample_rate_hz, samples, std::move(chunks));
     }
 
     size_t sample_count() const { return sample_count_; }
 
 private:
-    std::vector<PsramVector<int16_t>> chunks_;
+    RecordedClip::ChunkList chunks_;
     size_t sample_count_ = 0;
 };
 
@@ -442,7 +484,7 @@ void CaptureTask(void*)
         }
         const size_t read_count = static_cast<size_t>(samples_read);
 
-        bool reached_max = false;
+        bool stopped = false;
         {
             std::lock_guard<std::mutex> lock(s_mutex);
             s_input_level_percent = CalculateInputLevelPercent(samples.data(), read_count);
@@ -452,30 +494,49 @@ void CaptureTask(void*)
             }
 
             if (s_recording) {
-                s_clip_buffer.Append(samples.data(), read_count, MaxRecordingSamples());
-                if (s_clip_buffer.sample_count() >= MaxRecordingSamples()) {
+                const AppendResult appended =
+                    s_clip_buffer.Append(samples.data(), read_count, MaxRecordingSamples());
+                const bool capped = s_clip_buffer.sample_count() >= MaxRecordingSamples();
+                if (capped || appended.out_of_memory) {
                     s_recording = false;
                     s_capture_armed = false;
-                    s_stop_reason = StopReason::kMaxDuration;
-                    s_last_clip =
-                        s_clip_buffer.Finalize(kSampleRateHz);
+                    s_stop_reason =
+                        capped ? StopReason::kMaxDuration : StopReason::kError;
+                    s_last_clip = s_clip_buffer.Finalize(kSampleRateHz);
                     s_has_clip = s_last_clip && !s_last_clip->empty();
-                    reached_max = true;
+                    stopped = true;
                 }
             }
         }
 
-        if (reached_max) {
+        if (stopped) {
             uint32_t duration_ms = 0;
+            size_t sample_count = 0;
+            StopReason reason = StopReason::kNone;
             {
                 std::lock_guard<std::mutex> lock(s_mutex);
+                reason = s_stop_reason;
                 if (s_last_clip) {
                     duration_ms = s_last_clip->duration_ms();
+                    sample_count = s_last_clip->sample_count();
                 }
             }
             s_codec->EnableInput(false);
-            ESP_LOGI(kTag, "Recording ended: reason=max_duration duration_ms=%lu",
-                     static_cast<unsigned long>(duration_ms));
+            if (reason == StopReason::kError) {
+                ESP_LOGE(kTag,
+                         "Recording ended: reason=out_of_memory duration_ms=%lu samples=%u "
+                         "psram_free=%u psram_largest=%u",
+                         static_cast<unsigned long>(duration_ms),
+                         static_cast<unsigned>(sample_count),
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                         static_cast<unsigned>(
+                             heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
+            } else {
+                ESP_LOGI(kTag,
+                         "Recording ended: reason=max_duration duration_ms=%lu samples=%u",
+                         static_cast<unsigned long>(duration_ms),
+                         static_cast<unsigned>(sample_count));
+            }
             Notify();
         }
     }
@@ -639,6 +700,7 @@ esp_err_t Arm()
 
 esp_err_t Start(StartMode mode)
 {
+    bool out_of_memory = false;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         if (!s_initialized || !s_capture_armed || s_recording) {
@@ -646,17 +708,43 @@ esp_err_t Start(StartMode mode)
         }
 
         s_clip_buffer.Clear();
-        if (mode == StartMode::kIncludePreroll) {
-            s_preroll_buffer.ForEachOrdered([](const int16_t* samples, size_t sample_count) {
-                s_clip_buffer.Append(samples, sample_count, MaxRecordingSamples());
+        if (!s_clip_buffer.EnsureIndex()) {
+            out_of_memory = true;
+        } else if (mode == StartMode::kIncludePreroll) {
+            s_preroll_buffer.ForEachOrdered([&](const int16_t* samples, size_t sample_count) {
+                if (out_of_memory) {
+                    return;
+                }
+                if (s_clip_buffer.Append(samples, sample_count, MaxRecordingSamples())
+                        .out_of_memory) {
+                    out_of_memory = true;
+                }
             });
         }
-        s_recording = true;
-        s_capture_preview = false;
-        s_stop_reason = StopReason::kNone;
+        if (out_of_memory) {
+            s_capture_armed = false;
+            s_capture_preview = false;
+            s_stop_reason = StopReason::kError;
+            s_clip_buffer.Clear();
+        } else {
+            s_recording = true;
+            s_capture_preview = false;
+            s_stop_reason = StopReason::kNone;
+        }
     }
 
     StopPreviewTimer();
+    if (out_of_memory) {
+        if (s_codec != nullptr) {
+            s_codec->EnableInput(false);
+        }
+        ESP_LOGE(kTag,
+                 "Recording failed to start: reason=out_of_memory psram_free=%u psram_largest=%u",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)));
+        Notify();
+        return ESP_ERR_NO_MEM;
+    }
     ESP_LOGI(kTag, "Recording started: mode=%s",
              mode == StartMode::kIncludePreroll ? "include_preroll" : "fresh");
     Notify();
@@ -684,18 +772,20 @@ esp_err_t Finish()
     }
 
     uint32_t duration_ms = 0;
+    size_t samples = 0;
     if (had_recording) {
         std::lock_guard<std::mutex> lock(s_mutex);
         if (s_last_clip) {
             duration_ms = s_last_clip->duration_ms();
+            samples = s_last_clip->sample_count();
         }
     }
     StopPreviewTimer();
     if (s_codec != nullptr) {
         s_codec->EnableInput(false);
     }
-    ESP_LOGI(kTag, "Recording ended: reason=finished duration_ms=%lu",
-             static_cast<unsigned long>(duration_ms));
+    ESP_LOGI(kTag, "Recording ended: reason=finished duration_ms=%lu samples=%u",
+             static_cast<unsigned long>(duration_ms), static_cast<unsigned>(samples));
     Notify();
     return ESP_OK;
 }
@@ -703,13 +793,15 @@ esp_err_t Finish()
 esp_err_t Cancel()
 {
     uint32_t duration_ms = 0;
+    size_t samples = 0;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         if (!s_initialized) {
             return ESP_ERR_INVALID_STATE;
         }
         if (s_recording) {
-            duration_ms = static_cast<uint32_t>((s_clip_buffer.sample_count() * 1000ULL) / kSampleRateHz);
+            samples = s_clip_buffer.sample_count();
+            duration_ms = static_cast<uint32_t>((samples * 1000ULL) / kSampleRateHz);
         }
         s_capture_armed = false;
         s_recording = false;
@@ -727,8 +819,8 @@ esp_err_t Cancel()
     if (s_codec != nullptr) {
         s_codec->EnableInput(false);
     }
-    ESP_LOGI(kTag, "Recording ended: reason=canceled duration_ms=%lu",
-             static_cast<unsigned long>(duration_ms));
+    ESP_LOGI(kTag, "Recording ended: reason=canceled duration_ms=%lu samples=%u",
+             static_cast<unsigned long>(duration_ms), static_cast<unsigned>(samples));
     Notify();
     return ESP_OK;
 }

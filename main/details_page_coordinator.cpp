@@ -5,6 +5,7 @@
 #include <ctime>
 
 #include "project_assets.h"
+#include "timeline_format.h"
 
 namespace {
 
@@ -65,15 +66,6 @@ std::string FormatTimeLabel(const RecordingEntry& entry)
         }
     }
     return "--:--";
-}
-
-std::string FormatDurationLabel(uint32_t duration_ms)
-{
-    const uint32_t seconds = duration_ms / 1000U;
-    if (seconds < 60U) {
-        return std::to_string(seconds) + "s";
-    }
-    return std::to_string(seconds / 60U) + "m";
 }
 
 std::string TagText(RecordingTag tag)
@@ -257,7 +249,8 @@ void DetailsPageCoordinator::ApplyEntry(const RecordingEntry& entry)
     recording_header_.tag_icon_asset =
         entry.metadata.follow_up ? project_assets::GetIcon(EmbeddedIconId::kPin) : nullptr;
     recording_header_.time_text = FormatTimeLabel(entry);
-    recording_header_.minute_seconds_text = FormatDurationLabel(entry.metadata.duration_ms);
+    recording_header_.minute_seconds_text =
+        timeline_format::FormatDurationLabel(entry.metadata.duration_ms);
     recording_header_.tag_text = TagText(entry.metadata.tag);
     recording_header_.selected = false;
 }
