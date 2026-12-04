@@ -269,12 +269,15 @@ bool FoldInto(std::string_view text, bool* truncated)
     return true;
 }
 
-bool AddRun(uint16_t off, uint16_t len, uint8_t style)
+// `floor` is the first run of the line being built. A wrapped word is contiguous
+// with the previous line's run, so merging across that boundary would pull the
+// whole paragraph back onto line one.
+bool AddRun(uint16_t off, uint16_t len, uint8_t style, uint16_t floor)
 {
     if (len == 0) {
         return true;
     }
-    if (s_slab->run_count > 0) {
+    if (s_slab->run_count > floor) {
         Run& prev = s_slab->runs[s_slab->run_count - 1];
         if (prev.style == style && static_cast<uint16_t>(prev.off + prev.len) == off) {
             prev.len = static_cast<uint16_t>(prev.len + len);
@@ -388,7 +391,7 @@ bool EmitWrapped(const Run* slices, int slice_count, uint8_t kind, int indent, c
                     ++i;
                     continue;
                 }
-                if (!AddRun(static_cast<uint16_t>(slice.off + i), 1, slice.style)) {
+                if (!AddRun(static_cast<uint16_t>(slice.off + i), 1, slice.style, run_start)) {
                     return false;
                 }
                 column += space_w;
@@ -399,17 +402,56 @@ bool EmitWrapped(const Run* slices, int slice_count, uint8_t kind, int indent, c
             while (j < slice.len && s_slab->text[slice.off + j] != ' ') {
                 ++j;
             }
+            const uint16_t word_off = static_cast<uint16_t>(slice.off + i);
             const uint16_t word_len = static_cast<uint16_t>(j - i);
-            const int word_w = MeasureSpan(slice.style, static_cast<uint16_t>(slice.off + i), word_len);
-            if (column > 0 && column + word_w > inner) {
+            const int word_w = MeasureSpan(slice.style, word_off, word_len);
+            if (column > 0 && (inner <= 0 || column + word_w > inner)) {
                 if (!close_line()) {
                     return false;
                 }
             }
-            if (!AddRun(static_cast<uint16_t>(slice.off + i), word_len, slice.style)) {
-                return false;
+            // A word wider than the box breaks on a character boundary. Anything
+            // that fits stays whole, including after a hanging indent.
+            if (word_w > inner) {
+                uint16_t pos = 0;
+                while (pos < word_len) {
+                    const int limit = column == 0 ? inner : inner - column;
+                    uint16_t fit = pos;
+                    int acc = 0;
+                    if (limit > 0) {
+                        while (fit < word_len) {
+                            const int cw = MeasureSpan(slice.style,
+                                                       static_cast<uint16_t>(word_off + fit), 1);
+                            if (fit > pos && acc + cw > limit) {
+                                break;
+                            }
+                            acc += cw;
+                            ++fit;
+                            if (acc >= limit) {
+                                break;
+                            }
+                        }
+                    }
+                    if (fit == pos) {
+                        fit = static_cast<uint16_t>(pos + 1);
+                        acc = MeasureSpan(slice.style, static_cast<uint16_t>(word_off + pos), 1);
+                    }
+                    const uint16_t piece = static_cast<uint16_t>(fit - pos);
+                    if (!AddRun(static_cast<uint16_t>(word_off + pos), piece, slice.style, run_start)) {
+                        return false;
+                    }
+                    column += acc;
+                    pos = fit;
+                    if (pos < word_len && !close_line()) {
+                        return false;
+                    }
+                }
+            } else {
+                if (!AddRun(word_off, word_len, slice.style, run_start)) {
+                    return false;
+                }
+                column += word_w;
             }
-            column += word_w;
             i = j;
         }
     }
@@ -726,7 +768,7 @@ bool BuildMarkdown(std::string_view text, int max_width, design::TypographyRole 
             const uint16_t off = s_slab->text_len;
             s_slab->text_len = static_cast<uint16_t>(s_slab->text_len + 3);
             const uint16_t start = s_slab->run_count;
-            if (AddRun(off, 3, kBody)) {
+            if (AddRun(off, 3, kBody, start)) {
                 const int h = LineHeight(s_slab->body_role) + s_slab->line_gap;
                 AddLine(kKindText, h, 0, 0, nullptr, start, s_slab->run_count);
             }
