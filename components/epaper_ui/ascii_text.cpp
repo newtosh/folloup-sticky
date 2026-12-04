@@ -437,6 +437,23 @@ void Fold(uint32_t cp, char* out, int* n)
 
 }  // namespace
 
+int FoldCodepoint(uint32_t cp, char* out, int cap)
+{
+    if (out == nullptr || cap <= 0) {
+        return 0;
+    }
+    char folded[8] = {};
+    int count = 0;
+    Fold(cp, folded, &count);
+    if (count > cap) {
+        count = cap;
+    }
+    if (count > 0) {
+        std::memcpy(out, folded, static_cast<size_t>(count));
+    }
+    return count;
+}
+
 void AsciiCursorInit(AsciiCursor* cursor, std::string_view text)
 {
     if (cursor == nullptr) {

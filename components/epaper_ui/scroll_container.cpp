@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "asset_types.h"
+#include "epaper_ui/markdown_text.h"
 #include "generated_epaper_icons.h"
 #include "render_utils.h"
 
@@ -122,6 +123,9 @@ bool ScrollContainerHasOverflow(int origin_x,
     }
     const UiRect panel = ScrollContainerPanelBounds(origin_x, origin_y, style);
     const UiRect viewport = ContentViewport(panel, style);
+    if (BuildMarkdown(state.content_text, viewport.width, style.text_role, style.line_gap)) {
+        return MarkdownTotalHeight() > viewport.height;
+    }
     const int total = static_cast<int>(
         BuildWrappedLines(state.content_text, style.text_role, viewport.width).size());
     return total > VisibleLineCapacity(viewport, style);
@@ -191,6 +195,30 @@ void DrawScrollContainer(uint8_t* framebuffer,
                                state.empty_state_message, style.empty_state_role,
                                style.empty_state_text_color);
         }
+    } else if (BuildMarkdown(state.content_text, viewport.width, style.text_role, style.line_gap)) {
+        const int total_h = MarkdownTotalHeight();
+        const int max_scroll = std::max(0, total_h - viewport.height);
+        const int offset = max_scroll > 0 ? ((max_scroll * ClampedPercent(state)) + 50) / 100 : 0;
+        int consumed = 0;
+        int y = viewport.y;
+        bool drawing = false;
+        const int count = MarkdownLineCount();
+        for (int index = 0; index < count; ++index) {
+            const int advance = MarkdownLineAdvance(index);
+            if (!drawing) {
+                if (consumed + advance <= offset) {
+                    consumed += advance;
+                    continue;
+                }
+                drawing = true;
+            }
+            if (y > viewport.y && y + advance > viewport.bottom()) {
+                break;
+            }
+            DrawMarkdownLine(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
+                             viewport.x, y, viewport.width, index, style.text_color);
+            y += advance;
+        }
     } else {
         const std::vector<std::string> lines =
             BuildWrappedLines(state.content_text, style.text_role, viewport.width);
@@ -233,25 +261,22 @@ void DrawScrollContainer(uint8_t* framebuffer,
 
     if (!track_inner.IsEmpty()) {
         const UiRect viewport_for_thumb = viewport;
-        const int total = state.content_text.empty()
-                              ? 0
-                              : static_cast<int>(BuildWrappedLines(state.content_text,
-                                                                   style.text_role,
-                                                                   viewport_for_thumb.width)
-                                                     .size());
-        const int capacity = VisibleLineCapacity(viewport_for_thumb, style);
+        const int total_h = MarkdownTotalHeight();
+        const int view_h = viewport_for_thumb.height;
         UiRect thumb = track_inner;
-        if (total > 0 && capacity > 0) {
+        if (total_h > 0 && view_h > 0) {
             const int thumb_height = std::clamp(
-                (track_inner.height * capacity + (total / 2)) / total,
+                (track_inner.height * view_h + (total_h / 2)) / total_h,
                 std::min(track_inner.height, ClampPositive(style.min_thumb_height)),
                 track_inner.height);
-            const int max_offset = std::max(0, total - capacity);
-            if (max_offset <= 0) {
+            const int max_scroll = std::max(0, total_h - view_h);
+            if (max_scroll <= 0) {
                 thumb = track_inner;
             } else {
                 const int travel = std::max(0, track_inner.height - thumb_height);
-                thumb = {track_inner.x, track_inner.y + ((travel * ClampedPercent(state)) + 50) / 100,
+                const int offset = ((max_scroll * ClampedPercent(state)) + 50) / 100;
+                thumb = {track_inner.x,
+                         track_inner.y + ((travel * offset) + (max_scroll / 2)) / max_scroll,
                          track_inner.width, thumb_height};
             }
         }

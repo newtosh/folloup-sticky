@@ -22,6 +22,11 @@ struct AsciiCursor {
 void AsciiCursorInit(AsciiCursor* cursor, std::string_view text);
 bool AsciiCursorNext(AsciiCursor* cursor, char* out);
 
+// Fold one Unicode scalar to the ASCII AsciiCursor already draws.
+// Returns the number of bytes written, or 0 when the codepoint is dropped.
+// A newline is a space here; the markdown walker keeps real newlines itself.
+int FoldCodepoint(uint32_t cp, char* out, int cap);
+
 }  // namespace epaper_ui
 
 #endif  // EPAPER_UI_ASCII_TEXT_H_
