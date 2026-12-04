@@ -25,7 +25,7 @@ std::string FormatDateLabel(const std::string& created_local_date);
 // valid, otherwise "--:--".
 std::string FormatTimeLabel(bool time_valid, int64_t created_unix_seconds);
 
-// Compact duration: "<Ns>" under a minute, otherwise "<Nm>".
+// Compact duration: "<Ns>" under a minute, otherwise "M:SS".
 std::string FormatDurationLabel(uint32_t duration_ms);
 
 // Trim leading/trailing whitespace from a transcript (empty when all whitespace).

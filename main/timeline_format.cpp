@@ -67,11 +67,15 @@ std::string FormatTimeLabel(bool time_valid, int64_t created_unix_seconds)
 
 std::string FormatDurationLabel(uint32_t duration_ms)
 {
-    const uint32_t seconds = duration_ms / 1000U;
-    if (seconds < 60U) {
-        return std::to_string(seconds) + "s";
+    const uint32_t total_seconds = duration_ms / 1000U;
+    if (total_seconds < 60U) {
+        return std::to_string(total_seconds) + "s";
     }
-    return std::to_string(seconds / 60U) + "m";
+    char text[16];
+    std::snprintf(text, sizeof(text), "%lu:%02lu",
+                  static_cast<unsigned long>(total_seconds / 60U),
+                  static_cast<unsigned long>(total_seconds % 60U));
+    return text;
 }
 
 std::string TrimTranscript(const std::string& text)

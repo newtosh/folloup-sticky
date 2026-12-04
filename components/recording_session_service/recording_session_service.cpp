@@ -552,8 +552,11 @@ bool HandlePowerLongPressStart(const Context& context)
         std::lock_guard<std::mutex> lock(s_mutex);
         if (err != ESP_OK) {
             s_snapshot.phase = Phase::kFailed;
-            s_snapshot.last_status_message = "Recording failed to start";
-            s_snapshot.last_error_code = "record_start_failed";
+            s_snapshot.last_status_message = err == ESP_ERR_NO_MEM
+                                                 ? "Recording stopped, memory full"
+                                                 : "Recording failed to start";
+            s_snapshot.last_error_code =
+                err == ESP_ERR_NO_MEM ? "out_of_memory" : "record_start_failed";
             s_snapshot.last_error_message = esp_err_to_name(err);
             NotifyLocked();
             return false;
@@ -812,6 +815,14 @@ void HandleRecordingEvent(const recording_service::Event& event)
                 s_snapshot.last_error_code = guardrail.error_code;
                 s_snapshot.last_error_message = guardrail.status_message;
             }
+        } else if (event.ui_state.stop_reason == recording_service::StopReason::kError &&
+                   !event.ui_state.has_clip &&
+                   (s_snapshot.phase == Phase::kStartCue ||
+                    s_snapshot.phase == Phase::kRecording)) {
+            s_snapshot.phase = Phase::kFailed;
+            s_snapshot.last_status_message = "Recording stopped, memory full";
+            s_snapshot.last_error_code = "out_of_memory";
+            s_snapshot.last_error_message = "Not enough memory to keep recording";
         }
 
         NotifyLocked();

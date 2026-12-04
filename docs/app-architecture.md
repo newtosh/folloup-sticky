@@ -1206,7 +1206,12 @@ Current scope:
 - create a dedicated capture task that reads short PCM chunks from the codec
 - keep a one-second PSRAM-backed pre-roll ring buffer while armed
 - support starting a recording with or without pre-roll
-- store the active clip in PSRAM-backed chunks with a 10-second max duration
+- store the active clip in PSRAM-backed chunks. The hard cap is 3 minutes
+  (16 kHz mono s16, about 5.5 MB of the 8 MB PSRAM). Hitting the cap ends the
+  take the same way a button release does: the clip is kept, the log says
+  `reason=max_duration`, and the tag menu says the limit was reached. If the
+  next chunk cannot be allocated, the take stops with `reason=out_of_memory`
+  and the samples already captured are kept.
 - track a simple input-level percentage for UI/debug/VAD preparation
 - expose `Arm()`, `Start()`, `Finish()`, `Cancel()`, `DiscardClip()`, and
   `GetRecordedClip()`
