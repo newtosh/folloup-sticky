@@ -239,6 +239,13 @@ inline constexpr int kSdStatusYOffset = 1;
 
 }  // namespace global_footer
 
+// Top of the sticky footer. Scroll viewports end here so a row is not drawn under the nav.
+// 16 px bottom padding + 58 px footer button.
+inline int FooterTop(int portrait_height)
+{
+    return portrait_height - global_footer::kBottomPadding - global_footer::kButtonSize;
+}
+
 namespace carousel {
 
 inline constexpr int kPadding = spacing::k16;             // internal padding on all sides

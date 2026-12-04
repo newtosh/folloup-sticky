@@ -74,6 +74,7 @@ enum class NavigationItemRole : uint8_t {
     // (item_index = the entry's index in the page's row table).
     kSettingsBack,
     kSettingsListItem,
+    kSettingsInfo,
     kWifiPageBack,
     kTimePageBack,
     kTodosPageTabs,
@@ -96,10 +97,12 @@ struct NavigationModel {
 };
 
 // Settings list page: optional back chevron (sub-pages), then the focusable entries in order
-// (entry_indexes[i] becomes item_index), then the footer.
+// (entry_indexes[i] becomes item_index), then the footer unless include_footer is false.
+// The landing passes false so up/down wrap only its rows.
 NavigationModel BuildSettingsPageNavigationModel(bool with_back = false,
                                                  const int* entry_indexes = nullptr,
-                                                 int entry_count = 0);
+                                                 int entry_count = 0,
+                                                 bool include_footer = true);
 NavigationModel BuildWifiPageNavigationModel();
 NavigationModel BuildTimePageNavigationModel();
 NavigationModel BuildDashboardPageNavigationModel();

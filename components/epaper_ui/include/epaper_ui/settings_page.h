@@ -44,6 +44,13 @@ struct SettingsPageState {
     int entry_count = 0;
     std::array<SettingsEntryState, kSettingsMaxEntries> entries = {};
     SdStatusState storage_status = {};
+    // Category pages only. The landing uses the info box instead.
+    std::string_view footer_hint = {};
+    // Landing only. Read-only, lower right, never a focus stop.
+    std::string_view version_text = {};
+    bool show_info = false;
+    bool info_selected = false;
+    bool info_open = false;
 };
 
 void DrawSettingsPage(uint8_t* framebuffer,

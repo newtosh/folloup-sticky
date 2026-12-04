@@ -38,6 +38,9 @@ ActivateResult HandlePrimaryActivate(const SettingsPageCoordinator& coordinator)
     if (coordinator.IsRoleFocused(NavigationItemRole::kSettingsBack)) {
         return Handled(ActivateIntent::kNavigateBack);
     }
+    if (coordinator.IsRoleFocused(NavigationItemRole::kSettingsInfo)) {
+        return Handled(ActivateIntent::kToggleInfo);
+    }
 
     const SettingsAction action = coordinator.FocusedAction();
     const SettingsSection target = SettingsPageCoordinator::SectionOpenedBy(action);
@@ -147,6 +150,9 @@ void ApplyPrimaryActivateResult(const ActivateResult& result,
             return;
         case ActivateIntent::kShowActionWheel:
             Run(callbacks.show_action_wheel);
+            return;
+        case ActivateIntent::kToggleInfo:
+            Run(callbacks.toggle_info);
             return;
         case ActivateIntent::kRefresh:
             Run(callbacks.refresh);

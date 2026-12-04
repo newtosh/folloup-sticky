@@ -21,12 +21,6 @@ int PageWidth(int portrait_width)
     return std::max(0, portrait_width - (2 * kMargin));
 }
 
-int FooterTop(int portrait_height)
-{
-    return portrait_height - design::global_footer::kBottomPadding -
-           design::global_footer::kButtonSize;
-}
-
 ListItemHeaderStyle HeaderStyle(int width)
 {
     ListItemHeaderStyle style = {};
@@ -70,7 +64,7 @@ Layout BuildLayout(int portrait_width, int portrait_height, bool show_transcribe
                      design::list_item_header::kHeight};
 
     const int scroll_top = layout.header.bottom() + kHeaderScrollGap;
-    const int footer_top = FooterTop(portrait_height);
+    const int footer_top = design::FooterTop(portrait_height);
     const int button_height = design::button::kHeight;
     const int button_top = std::max(scroll_top, footer_top - kButtonFooterGap - button_height);
     layout.scroll_panel_height = std::max(0, button_top - scroll_top - kScrollButtonGap);

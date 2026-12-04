@@ -18,12 +18,6 @@ int PageWidth(int portrait_width)
     return std::max(0, portrait_width - (2 * kMargin));
 }
 
-int FooterTop(int portrait_height)
-{
-    return portrait_height - design::global_footer::kBottomPadding -
-           design::global_footer::kButtonSize;
-}
-
 struct Layout {
     UiRect heading = {};
     UiRect timeline = {};
@@ -38,7 +32,7 @@ Layout BuildLayout(int portrait_width, int portrait_height)
     layout.heading = {kMargin, content_top, page_width, LineHeight(kHeadingRole)};
 
     const int timeline_top = layout.heading.bottom() + kHeadingTimelineGap;
-    const int footer_top = FooterTop(portrait_height);
+    const int footer_top = design::FooterTop(portrait_height);
     const int timeline_height = std::max(0, footer_top - kTimelineFooterGap - timeline_top);
     layout.timeline = {kMargin, timeline_top, page_width, timeline_height};
     return layout;

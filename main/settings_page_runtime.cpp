@@ -135,7 +135,7 @@ footer_runtime::ProjectionState BuildFooterProjectionStateLocked()
 
 bool SectionShowsStorage(SettingsSection section)
 {
-    return section == SettingsSection::kRoot || section == SettingsSection::kStorage;
+    return section == SettingsSection::kSystemGroup || section == SettingsSection::kStorage;
 }
 
 // Live values for the rows, gathered into the PSRAM scratch (no large stack temporaries).
@@ -239,6 +239,10 @@ page_actions::FocusMoveOutcome MoveFocus(int delta)
             return result;
         }
         old_footer = FooterItemForFocusIndex(s_coordinator->focus().index());
+        if (s_coordinator->info_open()) {
+            result.handled = true;
+            return result;
+        }
         result = settings_page_interactions::HandleMoveFocus(*s_coordinator, delta);
         if (!result.handled) {
             return result;
@@ -349,13 +353,52 @@ bool RequestParentSection()
         return false;
     }
     const SettingsSection section = s_coordinator->section();
-    if (section == SettingsSection::kRoot) {
+    const SettingsSection parent = SettingsPageCoordinator::ParentOf(section);
+    if (parent == section) {
         return false;
     }
     s_has_pending_section = true;
-    s_pending_section = SettingsSection::kRoot;
+    s_pending_section = parent;
     s_pending_focus_action = SettingsPageCoordinator::ActionOpening(section);
     return true;
+}
+
+bool SetInfoOpen(bool open)
+{
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (!ReadyLocked() || s_coordinator->section() != SettingsSection::kRoot) {
+            return false;
+        }
+        if (s_coordinator->info_open() == open) {
+            return false;
+        }
+        s_coordinator->set_info_open(open);
+        changed = true;
+    }
+    if (changed) {
+        (void)UpdateDisplayStateAndRequestRefresh(display_service::RefreshMode::kPartial);
+    }
+    return changed;
+}
+
+bool ToggleInfoBox()
+{
+    bool open = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (!ReadyLocked() || s_coordinator->section() != SettingsSection::kRoot) {
+            return false;
+        }
+        open = !s_coordinator->info_open();
+    }
+    return SetInfoOpen(open);
+}
+
+bool CloseInfoBox()
+{
+    return SetInfoOpen(false);
 }
 
 SettingsSection CurrentSection()

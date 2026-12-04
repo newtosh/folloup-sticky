@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <string_view>
 
+#include "design_tokens.h"
 #include "epaper_ui/button.h"
 #include "epaper_ui/menu_toggle.h"
 #include "epaper_ui/page_title.h"
@@ -150,6 +151,82 @@ int DrawButtonEntry(const Canvas& canvas, int y, const SettingsEntryState& entry
     return y + style.height + design::spacing::k4;
 }
 
+// Approved landing geometry, portrait 480x800. The icon square is the same
+// pixels in the outline, filled, and expanded states, so a partial refresh
+// of the open box does not redraw the glyph.
+constexpr int kInfoX = 28;
+constexpr int kInfoY = 610;
+constexpr int kInfoSize = 32;
+constexpr int kBoxX = 16;
+constexpr int kBoxY = 579;
+constexpr int kBoxRight = 464;
+constexpr int kBoxBottom = 675;  // exclusive; border ink ends at y 674
+constexpr int kBodyLine = 28;
+constexpr int kInfoPitch = 26;
+
+void FillDisk(const Canvas& canvas, int cx, int cy, int radius, uint8_t tone, int inner)
+{
+    const int outer = radius * radius;
+    const int hole = inner > 0 ? inner * inner : -1;
+    for (int dy = -radius; dy <= radius; ++dy) {
+        for (int dx = -radius; dx <= radius; ++dx) {
+            const int distance = dx * dx + dy * dy;
+            if (distance > outer || (hole >= 0 && distance < hole)) {
+                continue;
+            }
+            canvas.Fill({cx + dx, cy + dy, 1, 1}, tone);
+        }
+    }
+}
+
+void DrawInfoIcon(const Canvas& canvas, int x, int y, bool selected)
+{
+    const int cx = x + (kInfoSize / 2);
+    const int cy = y + (kInfoSize / 2);
+    const int radius = (kInfoSize / 2) - 1;
+    if (selected) {
+        FillDisk(canvas, cx, cy, radius, design::color::kBlack, 0);
+    } else {
+        FillDisk(canvas, cx, cy, radius, design::color::kBlack, radius - 2);
+    }
+    const uint8_t ink = selected ? design::color::kWhite : design::color::kBlack;
+    canvas.Fill({cx - 2, y + 7, 4, 4}, ink);
+    canvas.Fill({cx - 2, y + 14, 4, 11}, ink);
+}
+
+int VersionY()
+{
+    // 22px ink ends on y 698, which is 28px above the footer line at 726.
+    return (kBoxBottom - 1) + kBodyLine - LineHeight(design::TypographyRole::kLabelSmall) + 2;
+}
+
+void DrawInfoBox(const Canvas& canvas)
+{
+    const auto key_role = design::TypographyRole::kLabelSmallBold;
+    const auto action_role = design::TypographyRole::kLabelSmall;
+    const char* keys[] = {"Up/Down", "BOOT", "Double-click"};
+    const char* actions[] = {"Move", "Open", "Back / Home"};
+    const int width = kBoxRight - kBoxX;
+    const int height = kBoxBottom - kBoxY;
+    canvas.Fill({kBoxX, kBoxY, width, height}, design::color::kBlack);
+    canvas.Fill({kBoxX + 2, kBoxY + 2, width - 4, height - 4}, design::color::kWhite);
+
+    int key_w = 0;
+    for (const char* key : keys) {
+        key_w = std::max(key_w, MeasureText(key_role, key));
+    }
+    const int key_x = kInfoX + kInfoSize + 12;
+    const int action_x = key_x + key_w + 12;
+    // 26px pitch, centered on the fixed icon. The 22px font stays inside the box.
+    const int icon_center = kInfoY + (kInfoSize / 2);
+    int y = icon_center - kInfoPitch - (LineHeight(key_role) / 2);
+    for (int i = 0; i < 3; ++i) {
+        canvas.Text(key_x, y, keys[i], key_role, design::color::kBlack);
+        canvas.Text(action_x, y, actions[i], action_role, design::color::kBlack);
+        y += kInfoPitch;
+    }
+}
+
 int DrawStorage(const Canvas& canvas, int y, const SdStatusState& storage)
 {
     SdStatusStyle style = {};
@@ -179,6 +256,16 @@ void DrawSettingsPage(uint8_t* framebuffer,
     DrawStatusBar(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
                   status_bar_state);
 
+    const int footer_top = design::FooterTop(portrait_height);
+    int content_bottom = footer_top - design::spacing::k8;
+    if (state.show_info) {
+        content_bottom = kInfoY - design::spacing::k8;
+    } else if (!state.footer_hint.empty()) {
+        canvas.Text(kSideInset, footer_top - kBodyLine, state.footer_hint, kNoteRole,
+                    design::color::kBlack);
+        content_bottom = footer_top - kBodyLine - design::spacing::k8;
+    }
+
     int y = DrawPageTitle(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
                           kSideInset, StatusBarHeight() + kTopGap, state.title_text,
                           state.show_back, state.back_selected) +
@@ -187,6 +274,13 @@ void DrawSettingsPage(uint8_t* framebuffer,
     const int count = std::clamp(state.entry_count, 0, kSettingsMaxEntries);
     for (int index = 0; index < count; ++index) {
         const SettingsEntryState& entry = state.entries[static_cast<size_t>(index)];
+        const int block = entry.kind == SettingsEntryKind::kHeader ||
+                                  entry.kind == SettingsEntryKind::kNote
+                              ? LineHeight(kNoteRole) + design::spacing::k8
+                              : kRowHeight;
+        if (y + block > content_bottom) {
+            break;
+        }
         switch (entry.kind) {
             case SettingsEntryKind::kHeader:
                 y = DrawHeader(canvas, y, entry);
@@ -207,6 +301,20 @@ void DrawSettingsPage(uint8_t* framebuffer,
                 y = DrawStorage(canvas, y, state.storage_status);
                 break;
         }
+    }
+
+    if (state.show_info && !state.version_text.empty()) {
+        const int version_w = MeasureText(design::TypographyRole::kLabelSmall, state.version_text);
+        canvas.Text(portrait_width - kSideInset - version_w, VersionY(), state.version_text,
+                    design::TypographyRole::kLabelSmall, design::color::kBlack);
+    }
+    if (state.show_info && state.info_open) {
+        DrawInfoBox(canvas);
+    }
+    if (state.show_info) {
+        // Same square when the box is open, so the glyph itself is not redrawn
+        // as a moved icon. The panel diff is the border and the key text.
+        DrawInfoIcon(canvas, kInfoX, kInfoY, state.info_selected || state.info_open);
     }
 
     DrawGlobalFooter(framebuffer, raw_width, raw_height, portrait_width, portrait_height,

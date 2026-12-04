@@ -27,12 +27,6 @@ int PageWidth(int portrait_width)
     return std::max(0, portrait_width - (2 * kMargin));
 }
 
-int FooterTop(int portrait_height)
-{
-    return portrait_height - design::global_footer::kBottomPadding -
-           design::global_footer::kButtonSize;
-}
-
 struct Layout {
     UiRect heading = {};
     UiRect tabs = {};
@@ -59,7 +53,7 @@ Layout BuildLayout(int portrait_width, int portrait_height, const TodosPageState
         layout.tabs = SegmentControlBounds(kMargin, timeline_top, TabStyle(page_width));
         timeline_top = layout.tabs.bottom() + kHeadingTimelineGap;
     }
-    const int footer_top = FooterTop(portrait_height);
+    const int footer_top = design::FooterTop(portrait_height);
     const int timeline_height = std::max(0, footer_top - kTimelineFooterGap - timeline_top);
     layout.timeline = {kMargin, timeline_top, page_width, timeline_height};
     return layout;
@@ -143,7 +137,7 @@ void DrawTaskDetail(uint8_t* framebuffer, int raw_width, int raw_height, int por
     DrawTypographyText(framebuffer, raw_width, raw_height, portrait_width, portrait_height, kMargin,
                        y, "No description", kBodyRole, design::color::kBlack);
 
-    const int button_top = FooterTop(portrait_height) - kDetailBlockGap - design::button::kHeight;
+    const int button_top = design::FooterTop(portrait_height) - kDetailBlockGap - design::button::kHeight;
     const int half = std::max(0, (page_width - kButtonGap) / 2);
     ButtonStyle complete_style = {};
     complete_style.width = half;

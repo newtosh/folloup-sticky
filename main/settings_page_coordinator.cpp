@@ -67,17 +67,26 @@ constexpr SettingsEntryKind kNote = SettingsEntryKind::kNote;
 constexpr SettingsEntryKind kSdStatus = SettingsEntryKind::kSdStatus;
 
 // Row tables: const, in flash. Layout follows settings-ia/DESIGN.md section 2 (final per section 5).
-constexpr EntryDef kRootEntries[] = {
-    {kHeader, "Connect"},
+constexpr EntryDef kLandingEntries[] = {
+    {kRow, "Connect", SettingsAction::kOpenConnectGroup},
+    {kRow, "Device", SettingsAction::kOpenDeviceGroup},
+    {kRow, "System", SettingsAction::kOpenSystemGroup},
+};
+
+constexpr EntryDef kConnectGroupEntries[] = {
     {kRow, "Wi-Fi", SettingsAction::kOpenConnect, Value::kWifiSummary},
     {kRow, "Gemini key", SettingsAction::kOpenGemini, Value::kGeminiSummary},
     {kRow, "Todoist", SettingsAction::kOpenTodoist, Value::kTodoistSummary},
-    {kHeader, "Device"},
+};
+
+constexpr EntryDef kDeviceGroupEntries[] = {
     {kRow, "Time & sleep", SettingsAction::kOpenTimeSleep, Value::kClock},
     {kRow, "Power & battery", SettingsAction::kOpenPower, Value::kBatterySummary},
     {kRow, "Sound", SettingsAction::kOpenSound, Value::kSoundOnOff},
     {kRow, "Action wheel", SettingsAction::kOpenActionWheel},
-    {kHeader, "System"},
+};
+
+constexpr EntryDef kSystemGroupEntries[] = {
     {kRow, "Storage", SettingsAction::kOpenStorage, Value::kStorageFree},
     {kRow, "About & help", SettingsAction::kOpenAbout, Value::kFirmware},
 };
@@ -164,7 +173,14 @@ constexpr EntryDef kAboutEntries[] = {
 };
 
 constexpr SectionDef kSections[] = {
-    {SettingsSection::kRoot, "Settings", kRootEntries, static_cast<int>(std::size(kRootEntries))},
+    {SettingsSection::kRoot, "Settings", kLandingEntries,
+     static_cast<int>(std::size(kLandingEntries))},
+    {SettingsSection::kConnectGroup, "Connect", kConnectGroupEntries,
+     static_cast<int>(std::size(kConnectGroupEntries))},
+    {SettingsSection::kDeviceGroup, "Device", kDeviceGroupEntries,
+     static_cast<int>(std::size(kDeviceGroupEntries))},
+    {SettingsSection::kSystemGroup, "System", kSystemGroupEntries,
+     static_cast<int>(std::size(kSystemGroupEntries))},
     {SettingsSection::kConnect, "Wi-Fi", kConnectEntries,
      static_cast<int>(std::size(kConnectEntries))},
     {SettingsSection::kGemini, "Gemini key", kGeminiEntries,
@@ -182,7 +198,10 @@ constexpr SectionDef kSections[] = {
      static_cast<int>(std::size(kAboutEntries))},
 };
 
-static_assert(std::size(kRootEntries) <= epaper_ui::kSettingsMaxEntries);
+static_assert(std::size(kLandingEntries) <= epaper_ui::kSettingsMaxEntries);
+static_assert(std::size(kConnectGroupEntries) <= epaper_ui::kSettingsMaxEntries);
+static_assert(std::size(kDeviceGroupEntries) <= epaper_ui::kSettingsMaxEntries);
+static_assert(std::size(kSystemGroupEntries) <= epaper_ui::kSettingsMaxEntries);
 static_assert(std::size(kConnectEntries) <= epaper_ui::kSettingsMaxEntries);
 static_assert(std::size(kGeminiEntries) <= epaper_ui::kSettingsMaxEntries);
 static_assert(std::size(kTodoistEntries) <= epaper_ui::kSettingsMaxEntries);
@@ -228,8 +247,18 @@ page_navigation::NavigationModel BuildModel(SettingsSection section)
             indexes[count++] = index;
         }
     }
-    return page_navigation::BuildSettingsPageNavigationModel(section != SettingsSection::kRoot,
-                                                             indexes, count);
+    const bool landing = section == SettingsSection::kRoot;
+    page_navigation::NavigationModel model =
+        page_navigation::BuildSettingsPageNavigationModel(!landing, indexes, count, !landing);
+    if (landing) {
+        model.items.push_back({
+            .section = page_navigation::NavigationItemSection::kSettingsPageMenu,
+            .role = page_navigation::NavigationItemRole::kSettingsInfo,
+            .item_index = 0,
+        });
+        model.item_count = static_cast<int>(model.items.size());
+    }
+    return model;
 }
 
 void Copy(char* out, std::string_view text)
@@ -475,6 +504,7 @@ void SettingsPageCoordinator::Show(SettingsSection section, SettingsAction focus
 {
     section_ = section;
     clear_key_armed_ = false;
+    info_open_ = false;
     navigation_model_ = BuildModel(section);
 
     // A new page opens on its first row (one UP reaches the back chevron); returning to a parent
@@ -550,6 +580,20 @@ void SettingsPageCoordinator::BuildState(const SettingsInputs& inputs,
     out->title_text = def.title;
     out->show_back = section_ != SettingsSection::kRoot;
     out->back_selected = IsRoleFocused(NavigationItemRole::kSettingsBack);
+    out->footer_hint = {};
+    out->version_text = {};
+    if (section_ == SettingsSection::kRoot) {
+        const esp_app_desc_t* app = esp_app_get_description();
+        Copy(version_, app != nullptr ? app->version : "unknown");
+        out->version_text = version_;
+        out->show_info = true;
+        out->info_selected = IsRoleFocused(page_navigation::NavigationItemRole::kSettingsInfo);
+        out->info_open = info_open_;
+    } else if (section_ == SettingsSection::kConnectGroup ||
+               section_ == SettingsSection::kDeviceGroup ||
+               section_ == SettingsSection::kSystemGroup) {
+        out->footer_hint = "BOOT opens. Double-click goes back.";
+    }
     out->entry_count = std::min(def.count, epaper_ui::kSettingsMaxEntries);
     for (int index = 0; index < out->entry_count; ++index) {
         const EntryDef& entry = def.entries[index];
@@ -663,6 +707,12 @@ void SettingsPageCoordinator::BuildState(const SettingsInputs& inputs,
 SettingsSection SettingsPageCoordinator::SectionOpenedBy(SettingsAction action)
 {
     switch (action) {
+        case SettingsAction::kOpenConnectGroup:
+            return SettingsSection::kConnectGroup;
+        case SettingsAction::kOpenDeviceGroup:
+            return SettingsSection::kDeviceGroup;
+        case SettingsAction::kOpenSystemGroup:
+            return SettingsSection::kSystemGroup;
         case SettingsAction::kOpenConnect:
             return SettingsSection::kConnect;
         case SettingsAction::kOpenGemini:
@@ -687,6 +737,12 @@ SettingsSection SettingsPageCoordinator::SectionOpenedBy(SettingsAction action)
 SettingsAction SettingsPageCoordinator::ActionOpening(SettingsSection section)
 {
     switch (section) {
+        case SettingsSection::kConnectGroup:
+            return SettingsAction::kOpenConnectGroup;
+        case SettingsSection::kDeviceGroup:
+            return SettingsAction::kOpenDeviceGroup;
+        case SettingsSection::kSystemGroup:
+            return SettingsAction::kOpenSystemGroup;
         case SettingsSection::kConnect:
             return SettingsAction::kOpenConnect;
         case SettingsSection::kGemini:
@@ -706,6 +762,30 @@ SettingsAction SettingsPageCoordinator::ActionOpening(SettingsSection section)
         case SettingsSection::kRoot:
         default:
             return SettingsAction::kNone;
+    }
+}
+
+SettingsSection SettingsPageCoordinator::ParentOf(SettingsSection section)
+{
+    switch (section) {
+        case SettingsSection::kConnectGroup:
+        case SettingsSection::kDeviceGroup:
+        case SettingsSection::kSystemGroup:
+            return SettingsSection::kRoot;
+        case SettingsSection::kConnect:
+        case SettingsSection::kGemini:
+        case SettingsSection::kTodoist:
+            return SettingsSection::kConnectGroup;
+        case SettingsSection::kTimeSleep:
+        case SettingsSection::kPower:
+        case SettingsSection::kSound:
+            return SettingsSection::kDeviceGroup;
+        case SettingsSection::kStorage:
+        case SettingsSection::kAbout:
+            return SettingsSection::kSystemGroup;
+        case SettingsSection::kRoot:
+        default:
+            return SettingsSection::kRoot;
     }
 }
 
